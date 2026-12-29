@@ -49,6 +49,12 @@ def on_path(m=None, **k):
 
 
 ROT = dict(part="b", point=[.35, .01, 0], direction=[.6, 0, .8], magnitude=dict(kind="harmonic", amplitude=4.0, freq_hz=3.0))
+def servo():
+    """Motor on the second joint: its acceleration ramps up, then jumps to another value between two output steps."""
+    sc = with_(1, motor=MotorDef("constant", dict(speed=1.0))); acc = lambda n, at, v, T: EventDef(n, dict(kind="time", at=at), dict(on="motor", target=sc.joints[1].name, op="accelerate", value=v, duration=T, profile="Cubic"))
+    sc.events = [acc("u", .05, 40., .06), acc("d", .1537, -25., 0.0)]; return sc
+
+
 CASES = {
     "hinges": arm, "free body spinning": lambda: free(Scene(parts=[part("a", (0, 0, 0))], forces=[G])),
     **{k: (lambda k=k: one(k)) for k in ("prismatic", "cylindrical", "spherical", "fixed", "planar", "inplane", "inline", "parallel")},
@@ -65,6 +71,7 @@ CASES = {
     "universal joint friction": lambda: one("universal", ax=(1, 0, 0), axis2=[1, .3, 0], friction=dict(mu=.1, radius=.008, length=.04)),
     "bushing per direction": lambda: with_(1, bushing=dict(kt=[1e5, 2e5, 4e4], ct=[50., 80., 100.], kr=[300., 200., 0.], cr=[.5, .4, .1], ft=[3., 0, -2.], fr=[.1, .2, 0])), "bushing": lambda: with_(1, bushing=dict(kt=1e5, ct=100., kr=300., cr=.5)), "redundant joints": lambda: arm(joints=[J("j3", "revolute", GROUND, "a", (0, 0, .1), (0, 0, 1))]),
     "rigid group": lambda: arm(parts=[part("c", (.4, .1, 0))], groups=[GroupDef("Q", ["b", "c"])]), "event": lambda: arm(forces=[F("f", "applied", **ROT)], events=[EventDef("e", dict(kind="time", at=.103), dict(on="force", target="f", op="off")), EventDef("d", dict(kind="time", at=.15), dict(on="joint", target="j2", op="off"))]),
+    "acceleration servo": servo,
     "rigid contact": lambda: drop("rigid"), "elastic contact": lambda: drop("elastic"), "contact groups": lambda: drop("rigid", True),
 }
 NOT_RIGID = {"bushing", "bushing per direction", "elastic contact"}; ALREADY = {"rigid contact", "contact groups", "joint limits"}

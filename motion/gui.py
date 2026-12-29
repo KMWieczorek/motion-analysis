@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import csv
 import sys
+import time
 import traceback
 
 import numpy as np
@@ -15,14 +16,14 @@ from matplotlib.figure import Figure
 
 from . import crashlog
 from .core import quat_to_mat
-from .dialogs import ArrowDialog, CsysDialog, SensorDialog, JointDialog, CouplingDialog, BushingDialog, SpringDialog, ForceDialog, ContactDialog, GravityDialog, GroupDialog, PartDialog, EventDialog, CollisionDialog
+from .dialogs import EventChart, SettingsDialog, ArrowDialog, CsysDialog, SensorDialog, JointDialog, CouplingDialog, BushingDialog, SpringDialog, ForceDialog, ContactDialog, GravityDialog, GroupDialog, PartDialog, EventDialog, CollisionDialog
 from .engine import NativeEngine, Engine
 from .loads import export_loads
 from .project import Project
 from .step_import import edge_path
-from .quantities import ALL, CATALOG, COMPONENTS, KINEMATIC, components, evaluate, uses_reference, curve, sensor
+from .quantities import ALL, CATALOG, COMPONENTS, KINEMATIC, components, evaluate, uses_reference, curve, in_units, raw_curve, sensor
 from .expressions import offered
-from .scene import GROUND, LINEAR, ForceDef, MOTOR_JOINTS
+from .scene import GROUND, LINEAR, ForceDef, MOTOR_JOINTS, load_defaults, save_defaults
 
 DARK = """
 QWidget { background:#2b2d31; color:#e6e6e6; font-size:10pt; }
@@ -45,6 +46,7 @@ class Worker(QtCore.QThread):
     progress = QtCore.Signal(float, float)
     done = QtCore.Signal(object)
     failed = QtCore.Signal(str)
+    moved = QtCore.Signal(object)                # {part: 4x4 matrix} while calculating
 
     def __init__(self, engine: Engine, scene, t_end, dt):
         super().__init__(); self.setStackSize(64 << 20); self.engine, self.scene, self.t_end, self.dt = engine, scene, t_end, dt; self.cancel = False
@@ -53,7 +55,10 @@ class Worker(QtCore.QThread):
         try:
             def cb(t, te):
                 self.progress.emit(t, te); return self.cancel
-            self.done.emit(self.engine.run(self.scene, self.t_end, self.dt, cb))
+            last = [0.0]
+            def live(poses):
+                if time.monotonic() - last[0] > 0.05: last[0] = time.monotonic(); self.moved.emit(poses())
+            self.done.emit(self.engine.run(self.scene, self.t_end, self.dt, cb, live if self.scene.settings.get("live") else None))
         except Exception:
             self.failed.emit(traceback.format_exc())
 
@@ -107,6 +112,8 @@ class MainWindow(W.QMainWindow):
         self.a_sensor = self._act(tb, "Add sensor", self.add_sensor, "act_add_sensor", "Largest value, average and more of a plotted curve, with an alert")
         self.a_plot = self._act(tb, "Plots", lambda: self.plot_dock.setVisible(True), "act_plots")
         self.a_csys = self._act(tb, "Coordinate system", self.add_csys, "act_add_csys", "Own axes for the components in plots")
+        self.a_chart = self._act(tb, "Event chart", self.event_chart, "act_event_chart", "Table and time chart of all events")
+        self.a_set = self._act(tb, "Settings", self.edit_settings, "act_settings", "Accuracy, units and defaults of the study")
         self.a_coll = self._act(tb, "Collision check", self.check_collisions, "act_collisions", "Find overlaps between parts over the solved motion")
         self.a_csv = self._act(tb, "Export CSV", self.export_csv, "act_csv")
         self.a_loads = self._act(tb, "Export loads (FEA)", self.export_loads, "act_loads", "Forces, moments, points and inertia loads of every part over time")
@@ -207,7 +214,7 @@ class MainWindow(W.QMainWindow):
 
     def _update_actions(self):
         has = self.project is not None
-        for a in (self.a_save, self.a_joint, self.a_coup, self.a_spring, self.a_force, self.a_contact, self.a_event, self.a_group, self.a_csys, self.a_grav, self.a_dof, self.a_solve): a.setEnabled(has)
+        for a in (self.a_save, self.a_joint, self.a_coup, self.a_spring, self.a_force, self.a_contact, self.a_event, self.a_group, self.a_csys, self.a_chart, self.a_set, self.a_grav, self.a_dof, self.a_solve): a.setEnabled(has)
         res = has and self.project.result is not None
         for a in (self.a_play, self.a_vec, self.a_arrows, self.a_sensor, self.a_coll, self.a_csv, self.a_loads): a.setEnabled(res)
         self.slider.setEnabled(res)
@@ -259,6 +266,7 @@ class MainWindow(W.QMainWindow):
                 a = e.action; it = W.QTreeWidgetItem(et, [f"{e.name}: {e.trigger['kind']} -> " + ("stop the study" if a["on"] == "study" else f"{a['target']} {a['op']}")]); it.setData(0, QtCore.Qt.UserRole, ("event", e.name))
         self.tree.expandAll()
         self._fill_targets()
+        if getattr(self, "chart", None) is not None and self.chart.isVisible(): self.chart.show_events(sc, self.project.result)
 
     def _fill_items(self):
         self.item.blockSignals(True); self.item.clear(); self.item.addItems([e[0] for e in CATALOG[self.cat.currentText()]]); self.item.blockSignals(False)
@@ -302,7 +310,7 @@ class MainWindow(W.QMainWindow):
         if not path: return
         try:
             self.statusBar().showMessage("Importing…"); W.QApplication.processEvents()
-            pr = Project.from_step(path)
+            pr = Project.from_step(path); pr.scene.settings = load_defaults()
         except Exception as e:
             self._msg(f"Could not import {path}:\n{e}"); return
         self._set_project(pr)
@@ -511,6 +519,34 @@ class MainWindow(W.QMainWindow):
         sc = self.project.scene; dlg = EventDialog(self, sc, next_name=self._next("Event", sc.events))
         if dlg.exec(): sc.events.append(dlg.result()); self._refresh_tree()
 
+    def event_chart(self):
+        if getattr(self, "chart", None) is None:
+            self.chart = EventChart(self); self.chart.setStyleSheet(DARK); self.chart.edit.connect(lambda n: self._edit_named("event", n))
+        self.chart.show_events(self.project.scene, self.project.result); self.chart.show(); self.chart.raise_()
+
+    def _edit_named(self, kind, name):
+        it = W.QTreeWidgetItem([name]); it.setData(0, QtCore.Qt.UserRole, (kind, name)); self.edit_item(it)
+
+    def edit_settings(self):
+        sc = self.project.scene; dlg = SettingsDialog(self, sc.settings)
+        if not dlg.exec(): return
+        new, old = dlg.result(), sc.settings
+        if new["mesh_tol"] != old["mesh_tol"]: sc.collision.clear()
+        if new["units"] != old["units"] and self.project.result is not None:
+            was = [self._unit_of(s) for s in sc.sensors]; sc.settings = new
+            for s, a in zip(sc.sensors, was):                      # the limits keep their size
+                b = self._unit_of(s)
+                if a and b: s.low *= b / a; s.high *= b / a
+        sc.settings = new; self.refresh_curves(); self._sensors_changed()
+        if dlg.keep.isChecked():
+            try: save_defaults(new); self.statusBar().showMessage("Saved as defaults for new studies", 8000)
+            except OSError as e: self._msg(f"Could not save the defaults: {e}")
+
+    def _unit_of(self, s):
+        """Size of the unit of a sensor's curve against the program's own unit."""
+        try: lab = raw_curve(self.project.result, self.project, s.curve)[2]; return in_units(self.project.scene.settings["units"], lab[lab.rfind("(") + 1:-1])[0]
+        except Exception: return None
+
     def _event_names(self, on, old, new):
         """Events follow a renamed joint, force or event; new=None removes the events that used it."""
         sc = self.project.scene; gone = []
@@ -653,7 +689,7 @@ class MainWindow(W.QMainWindow):
         except Exception as e: self._msg(f"Cannot prepare contact geometry: {e}"); return
         self.timer.stop()
         self.worker = Worker(self.engine, sc, sc.t_end, sc.dt)
-        self.worker.progress.connect(self._progress); self.worker.done.connect(self._solved); self.worker.failed.connect(self._failed)
+        self.worker.progress.connect(self._progress); self.worker.done.connect(self._solved); self.worker.failed.connect(self._failed); self.worker.moved.connect(self._show_poses)
         self.progress.setVisible(True); self.cancel_btn.setVisible(True); self.a_solve.setEnabled(False)
         self.worker.start()
 
@@ -663,12 +699,26 @@ class MainWindow(W.QMainWindow):
     def _progress(self, t, te):
         self.progress.setMaximum(1000); self.progress.setValue(int(1000 * t / te)); self.statusBar().showMessage(f"Solving… t = {t:.3f} s")
 
+    def _show_poses(self, P):
+        if self.worker is None: return                          # a late message; the results are already on screen
+        for n, m in P.items(): self.actors[n].user_matrix = m
+        for j in self.project.scene.joints:
+            if j.name in self.paths and j.a in P: self.paths[j.name].user_matrix = P[j.a]
+        for n in [a for a in list(self.plotter.actors) if str(a).startswith("rvec_")]: self.plotter.remove_actor(n, render=False)
+        self.plotter.render()
+
     def _end_worker(self):
         self.worker.wait()                                     # the thread must have ended before its object goes away
         self.worker = None; self.progress.setVisible(False); self.cancel_btn.setVisible(False); self._update_actions()
 
     def _failed(self, tb):
-        self._end_worker(); self._msg("The calculation failed:\n\n" + tb.splitlines()[-1] + "\n\n" + tb[-1500:])
+        self._end_worker(); self._back(); self._msg("The calculation failed:\n\n" + tb.splitlines()[-1] + "\n\n" + tb[-1500:])
+
+    def _back(self):
+        """Parts to where the results on screen (or the start pose) have them."""
+        if self.project.result is not None: self.set_frame(self.frame); return
+        for a in list(self.actors.values()) + list(self.paths.values()): a.user_matrix = np.eye(4)
+        self.plotter.render()
 
     def _solved(self, res):
         self._end_worker()

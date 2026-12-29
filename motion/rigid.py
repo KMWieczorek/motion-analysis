@@ -424,5 +424,6 @@ def simulate_rigid(model, shapes, laws, t_end, dt, h_max=2.5e-4, callback=None, 
             del st.impacts[seen:]
         close(k, snap); acc = fresh()
         if stop: break
+        model.last_state = S
         if callback is not None and callback(k * dt, t_end): res.cancelled = True; break
     return res, contacts, st

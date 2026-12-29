@@ -1,6 +1,7 @@
 #!/bin/bash
 # Runs window tests one after another: tests/run_gui.sh gui_flow gui_joints. Waits up to 60 s while another python test runs; prints exit codes.
 cd "$(dirname "$0")/.."
+export MOTION_SETTINGS=_shots/no_defaults.json      # the own defaults of the user must not change the tests
 busy() { powershell -NoProfile -Command "@(Get-CimInstance Win32_Process -Filter \"Name like 'python%'\" | Where-Object { \$_.CommandLine -match 'tests[\\\\/]|pytest|gui_' }).Count" | tr -d '\r'; }
 for g in "$@"; do
   n=0; while [ "$(busy)" != "0" ]; do n=$((n + 1)); [ $n -ge 12 ] && { echo "$g NOT RUN: another test is running"; continue 2; }; sleep 5; done

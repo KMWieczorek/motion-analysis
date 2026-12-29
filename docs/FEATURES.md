@@ -31,7 +31,7 @@ Status column (2026-12-29): **Built**, **Partly** (what is missing is named), **
 | Motion-study-specific mates (independent of assembly mates) | R | `c_motion_study_specific_mates` | **Built** (all joints belong to the study) |
 | Motion layout sketches | X | `c_motion_layout_sketches` (sketch-driven set-up in SolidWorks) | Outside |
 | Configuration-specific studies | X | `c_config_specific_motion_studies` | Outside |
-| Units and document units | R | `c_motion_study_troubleshooting` | **Partly**: fixed units (mm, N, N·m, deg or rpm), no choice |
+| Units and document units | R | `c_motion_study_troubleshooting` | **Built** for plots, sensors and CSV (length, force, moment, angle, angular speed); input fields keep mm, N, N·m, deg, rpm |
 
 ## 3. Mates / joints (`c_motion_study_mates.htm` and children)
 Assembly mates are used as joints. Mate types the pages mention: concentric, coincident, distance, angle, hinge, path, linear/linear coupler, symmetry, mate primitives.
@@ -80,7 +80,7 @@ Status: automatic handling, the warning, mate primitives and bushings (single jo
 |---|---|---|---|
 | Rotary motor, linear motor | R | `HIDD_DVE_AEMSIM_MOTORS_NEW` | **Built** |
 | Motor profiles: constant speed, distance (displacement, start, duration), oscillating (amplitude, frequency, phase), segments (piecewise in time or cycle angle), data points, expression, function file (.sldfcn) | R | same | **Built** (own function files; the format of .sldfnc files is not published, so those cannot be read) |
-| Servo motor: displacement, velocity, acceleration (event-based) | R | same, `c_servo_motors_event_based_motion_anal` | **Partly**: events can change speed, move by a distance or stop; no acceleration servo |
+| Servo motor: displacement, velocity, acceleration (event-based) | R | same, `c_servo_motors_event_based_motion_anal` | **Built** through events: change speed, accelerate, move by, stop |
 | Motor relative to a chosen component | R | same | **Built** |
 | Motors are kinematic drivers, not force-limited; motor strength independent of mass | R | same | **Built** |
 | Power consumption of motors | R | results list | **Built** |
@@ -100,7 +100,7 @@ Status: automatic handling, the warning, mate primitives and bushings (single jo
 Built: motor and force profiles constant, oscillating / harmonic, distance, step, segments, data points, expression; motor values as displacement, velocity or
 acceleration; segments and data against time or cycle angle. Segment shapes: `r_segment_type_function_defs` (its "Cycloidal" has the same formula as Quarter-Cosine; a true
 cycloid is added as "Cycloid (true)"). Own choices: motion given by speed or acceleration starts at 0; step uses the cubic shape. Not built: a result as the variable of a motor,
-custom segment types, event-based servo motors.
+custom segment types.
 
 Expressions follow the page of each function in the help. Where a page contradicts itself: CHEBY uses the standard recurrence (the page prints a product instead of a difference),
 AINT(-6.5) = -6 as the formula says (the example says 0), and SWEEP fades in from x0 to x0 + dx as the text says (the formula fades in from 0 to dx). Results stand in braces, for example `{hinge.angle}`,
@@ -125,7 +125,7 @@ Built: rigid contact without penetration (standard) and the elastic law of the h
 - Integrators: GSTIFF (default, variable order and step), WSTIFF (coefficients depend on step size, better with discontinuities), SI2_GSTIFF (stabilized index-2, better velocity and acceleration error control, slower).
 - Advanced options: integrator type, maximum iterations (default 25), initial / minimum / maximum step size, Jacobian re-evaluation frequency.
 - Study properties: frames per second, animate during simulation, replace redundant mates with bushings and their parameters, 3D contact resolution, precise contact, accuracy, cycle settings, plot defaults, show all messages, use as defaults.
-- Status: own solver, so the three integrators and their options are **not offered** (tolerances and steps are fixed in the program). Of the study properties, duration, output step and bushing replacement with its parameters are **built**; animate during the run, contact resolution, accuracy, plot defaults and "use as defaults" are **not built**.
+- Status: own solver, so the three integrators and their options are **not offered**; "Accuracy" sets the error limits (normal, 10x or 100x tighter; rigid contact: steps 2x or 4x shorter). Duration, output step, bushing replacement with its parameters, animate during the run, contact resolution (distance of the triangles from curved faces), accuracy, cycle time (in each profile) and "use as defaults" are **built**; plot defaults are **not built**.
 - Solver internals are not documented beyond the above. The integrator names (GSTIFF, WSTIFF, SI2_GSTIFF) are those of the ADAMS solver family; the help does not say the solver is ADAMS.
 
 ## 8. Results and plots (`c_motion_study_plots`, `r_cats_subcats_motion_results`, `HIDD_DVE_COSMOS_RESULTS`)
@@ -157,7 +157,9 @@ Built: events (`motion/events.py`, pages `c_task_triggers`, `r_event_based_motio
 joint angle or travel, distance between two points, part crossing a line, two parts overlapping; with delay, optionally repeating. Actions: motor on, off, change speed, move
 by, stop; force on, off, change; joint off, on; stop the study. Own choices, because the help does not say: 'off' lets a motor's joint move freely, 'stop' holds it; what is
 first switched 'on' is off before that; joints can be locked again only where their parts fit within 0.1 mm / 0.0001 rad. Conditions are looked at ten times per output step, then the
-moment is narrowed down (with rigid contact: exact to one internal step, 0.25 ms or less). Shorter crossings can be missed. Not built: chart view, acceleration servo, task table export.
+moment is narrowed down (with rigid contact: exact to one internal step, 0.25 ms or less). Shorter crossings can be missed. "Accelerate" goes from the present acceleration of the motor
+to the value within the duration, by the chosen profile, and stays there (the help gives no formula for the acceleration servo). "Event chart" shows the task table with start and end times of the last run and a
+time chart, and exports the table as CSV.
 
 
 Built: reflected load (inertia or mass at the motor), plot category "Motor sizing". Own definition, because the help gives no formula: effort per unit of motor
@@ -170,7 +172,7 @@ Built: "Export loads (FEA)" writes all loads of every part over time, format in 
 | Feature | Scope | Source | Status |
 |---|---|---|---|
 | Interference detection over time between selected components | R+ | `t_detecting_interference_motion` | **Built** |
-| Event-based motion: tasks with triggers (interference sensor, proximity, dimension, previous task start/finish, time) and actions (start/stop/change motor, force, torque, servo; stop motion; suppress mate) | R | `c_event_based_motion_*`, `c_task_*` (needs SolidWorks Simulation Professional) | **Partly**: no chart view, no acceleration servo, no task table export |
+| Event-based motion: tasks with triggers (interference sensor, proximity, dimension, previous task start/finish, time) and actions (start/stop/change motor, force, torque, servo; stop motion; suppress mate) | R | `c_event_based_motion_*`, `c_task_*` (needs SolidWorks Simulation Professional) | **Built** |
 | Reflected load mass and inertia (motor sizing) | R | `c_reflected_load_*` | **Built** (own definition, see above) |
 | Export to ADAMS (.adm plus geometry) | R+ | `t_exportingtoadams_motion` | **Not built** |
 | Load transfer to finite element stress analysis (stress, deformation, factor of safety; export of loads at a time to SOLIDWORKS Simulation) | X | `c_stress_analysis_motion`. Here: could export loads to the existing FEA app; flexible bodies are not rigid body dynamics | Loads export **built** (LOADS_FORMAT.md); stress is the FEA app's task |

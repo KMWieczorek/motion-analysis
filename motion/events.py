@@ -2,7 +2,7 @@
 
 Triggers (SolidWorks help c_task_triggers): time, another event (its start or end), joint travel or distance between two points
 ('dimension'), a part crossing a line ('proximity'), two parts overlapping ('interference'). All but time can have a delay.
-Actions (r_event_based_motion_view): motor or force on, off, change, stop; motor move (displacement servo); joint off, on; stop the study.
+Actions (r_event_based_motion_view): motor or force on, off, change, stop; motor move (displacement servo), accelerate (acceleration servo: from the present acceleration to the value, then constant); joint off, on; stop the study.
 Profiles of a change: r_feature_change_action_profiles.
 
 Own choices, because the help does not say: 'off' leaves a motor's joint free to move, 'stop' holds it. A motor or force whose first action
@@ -11,6 +11,7 @@ If a speed has to jump, the parts get the momentum change of a rigid jerk (mass 
 """
 from __future__ import annotations
 
+import csv
 import heapq
 import math
 
@@ -18,6 +19,7 @@ import numpy as np
 
 from .functions import Function
 from .interference import MIN_DEPTH, regions
+from .scene import LINEAR
 
 _pi = math.pi
 # name -> shape s(x), s', s'', integral of s, for x = 0..1
@@ -30,6 +32,31 @@ SHAPES = {
     "Harmonic": (lambda x: (1 - math.cos(_pi * x)) / 2, lambda x: _pi / 2 * math.sin(_pi * x), lambda x: _pi**2 / 2 * math.cos(_pi * x), lambda x: x / 2 - math.sin(_pi * x) / (2 * _pi)),
     "Cubic": (lambda x: 3 * x * x - 2 * x**3, lambda x: 6 * x * (1 - x), lambda x: 6 - 12 * x, lambda x: x**3 - x**4 / 2),
 }
+
+
+def task_table(scene, log=()):
+    """Rows (dict) of the task table, with the start and end times of the last run (log = RunResult.events; several if a task repeated)."""
+    lin = lambda n: any(j.name == n and j.kind in LINEAR for j in scene.joints); out = []
+    for e in scene.events:
+        t, a = e.trigger, e.action; k, on, op, tg = t["kind"], a["on"], a.get("op", ""), a.get("target", ""); g = lambda key, s=1.0: f"{t[key] * s:g}"
+        jl = k == "joint" and lin(t["joint"]); what = {"time": lambda: "Time", "event": lambda: t["event"], "joint": lambda: f"{t['joint']} {'travel' if jl else 'angle'}", "distance": lambda: f"Distance {t['part_a']} - {t['part_b']}",
+                "line": lambda: f"{t['part']} on a line", "interference": lambda: f"Overlap {t['part_a']} - {t['part_b']}"}[k]()
+        sign = "<=" if t.get("when", "above" if k == "joint" else "below") == "below" else ">="
+        cond = {"time": lambda: "", "event": lambda: "Task " + t.get("when", "end"), "joint": lambda: f"{sign} {g('value', 1e3 if jl else 180 / _pi)} {'mm' if jl else 'deg'}", "distance": lambda: f"{sign} {g('value', 1e3)} mm"}.get(k, lambda: "Begins" if t.get("when", "on") == "on" else "Ends")()
+        T = a.get("duration", 0.0) if op in ("change", "accelerate", "move") or (on, op) == ("motor", "stop") else 0.0
+        f, u = (1.0, "N or N·m") if on == "force" else {"change": (1e3, "mm/s") if lin(tg) else (30 / _pi, "rpm"), "accelerate": (1e3, "mm/s²") if lin(tg) else (180 / _pi, "deg/s²"), "move": (1e3, "mm") if lin(tg) else (180 / _pi, "deg")}.get(op, (1.0, ""))
+        S = [x["t"] for x in log if x["event"] == e.name]
+        out.append({"Name": e.name, "Description": e.note, "Trigger": what, "Condition": cond, "Time/Delay (s)": t.get("at", 0.0) if k == "time" else t.get("delay", 0.0), "Feature": tg or "Study", "Action": "stop" if on == "study" else op,
+                    "Value": f"{a.get('value', 0.0) * f:g} {u}" if op in ("change", "accelerate", "move") else "", "Duration (s)": T, "Profile": a.get("profile", "Cubic") if T else "", "Start (s)": S, "End (s)": [x + T for x in S]})
+    return out
+
+
+def save_task_table(path, rows):
+    """CSV for a spreadsheet; one line per start of a task."""
+    with open(path, "w", newline="", encoding="utf-8-sig") as fh:                                    # with a mark, so that spreadsheets show the units correctly
+        w = csv.writer(fh); keys = list(rows[0]) if rows else []; w.writerow(keys)
+        for r in rows:
+            for s, e in zip(r["Start (s)"], r["End (s)"]) if r["Start (s)"] else [("", "")]: w.writerow([s if k == "Start (s)" else e if k == "End (s)" else r[k] for k in keys])
 
 
 class Switched(Function):
@@ -50,6 +77,27 @@ def _speed_change(t0, x0, v0, v1, T, shape):
         x = (t - t0) / T
         return x0 + v0 * (t - t0) + dv * (T * S(x) if x < 1 else T * S(1.0) + (t - t0 - T))
     return val, (lambda t: v0 + dv * s((t - t0) / T) if t < t0 + T else v1), (lambda t: dv / T * s1((t - t0) / T) if t < t0 + T else 0.0)
+
+
+# integral over x of the integral of s, used by an acceleration that changes by a profile
+SHAPES2 = {
+    "Linear": lambda x: x**3 / 6,
+    "Constant Acceleration": lambda x: x**4 / 6 if x < .5 else x * x / 2 - x / 2 + 7 / 48 - (1 - x)**4 / 6,
+    "Cycloidal": lambda x: x**3 / 6 + (math.sin(2 * _pi * x) / (2 * _pi) - x) / (4 * _pi**2),
+    "Harmonic": lambda x: x * x / 4 - (1 - math.cos(_pi * x)) / (2 * _pi**2),
+    "Cubic": lambda x: x**4 / 4 - x**5 / 10,
+}
+
+
+def _acc_change(t0, x0, v0, a0, a1, T, shape):
+    """Acceleration from a0 to a1 within T, then constant."""
+    s, _, _, S = SHAPES[shape]; SS = SHAPES2[shape]; d = a1 - a0
+    def parts(t):                                           # integrals of the profile: speed and travel per unit of d
+        u = t - t0
+        if T <= 0: return u, u * u / 2
+        if u < T: return T * S(u / T), T * T * SS(u / T)
+        r = u - T; return T * S(1.0) + r, T * T * SS(1.0) + T * S(1.0) * r + r * r / 2
+    return (lambda t: x0 + v0 * (t - t0) + a0 * (t - t0)**2 / 2 + d * parts(t)[1]), (lambda t: v0 + a0 * (t - t0) + d * parts(t)[0]), (lambda t: a0 + d * s((t - t0) / T) if t < t0 + T else a1)
 
 
 def _value_change(t0, a, b, T, shape):
@@ -109,7 +157,7 @@ class EventRunner:
                     if self.joints[tg].flex: raise ValueError(f"joint '{tg}' is a bushing and cannot be switched")
                     if self.joints[tg].driver is not None: coord(tg)
                 elif on != "study": raise ValueError(f"unknown action on '{on}'")
-                if on != "study" and op not in dict(motor=("on", "off", "change", "stop", "move"), force=("on", "off", "change"), joint=("on", "off"))[on]: raise ValueError(f"'{op}' is not possible for a {on}")
+                if on != "study" and op not in dict(motor=("on", "off", "change", "accelerate", "stop", "move"), force=("on", "off", "change"), joint=("on", "off"))[on]: raise ValueError(f"'{op}' is not possible for a {on}")
                 if ac.get("profile", "Cubic") not in SHAPES: raise ValueError(f"unknown profile '{ac['profile']}'")
             except (KeyError, StopIteration) as ex: raise ValueError(f"event '{e.name}': missing or unknown entry {ex}")
             except ValueError as ex: raise ValueError(f"event '{e.name}': {ex}")
@@ -214,8 +262,9 @@ class EventRunner:
             return
         m, c = self.motors[tg], self.coord[tg]; x, r = float(c.value(S)), float(c.rate(S))
         if op == "off": off.add(id(d)); return
-        off.discard(id(d))
+        a0 = 0.0 if id(d) in off else m.d2(t); off.discard(id(d))
         if op == "on": g = m.p[0][1]; x -= g[0](0.0); m.set(t, lambda s: x + g[0](s - t), lambda s: g[1](s - t), lambda s: g[2](s - t))
+        elif op == "accelerate": m.set(t, *_acc_change(t, x, r, a0, v, T, sh))
         elif op == "move": m.set(t, *_value_change(t, x, x + v, T, sh))
         else: m.set(t, *_speed_change(t, x, r, 0.0 if op == "stop" else v, T, sh))
 

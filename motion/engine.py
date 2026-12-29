@@ -17,7 +17,7 @@ from .friction import JointFriction
 from .events import EventRunner, Switched
 from .functions import corners
 from .expressions import reader
-from .scene import LINEAR, force_function, Scene, GROUND, MOTOR_JOINTS
+from .scene import ACCURACY, SUBSTEP, LINEAR, force_function, Scene, GROUND, MOTOR_JOINTS
 
 
 @dataclass
@@ -90,8 +90,8 @@ class Engine(ABC):
     name = "engine"
 
     @abstractmethod
-    def run(self, scene: Scene, t_end: float, dt: float, progress=None) -> RunResult:
-        """progress(t, t_end) -> True to cancel."""
+    def run(self, scene: Scene, t_end: float, dt: float, progress=None, live=None) -> RunResult:
+        """progress(t, t_end) -> True to cancel. live(poses): called before progress; poses() gives {part: 4x4 matrix from its place at the start to now}."""
 
 
 def exponents(f, x0):
@@ -230,8 +230,21 @@ class NativeEngine(Engine):
             self.events = EventRunner(M, scene, {j.name: self.joint_map[j.name] for j in scene.joints}, self.motors, self.applied, sh, body)
         return M
 
-    def run(self, scene, t_end, dt, progress=None):
+    def run(self, scene, t_end, dt, progress=None, live=None):
         full = scene; M = self.build_model(scene); scene = self.solved
+        acc = scene.settings.get("accuracy", "normal")
+        if acc not in ACCURACY: raise ValueError(f"unknown accuracy '{acc}'")
+        tol = ACCURACY[acc]
+        if live is not None:
+            at0, names_i, own, user = {}, {b.name: k for k, b in enumerate(M.bodies)}, {m: g.name for g in full.groups for m in g.members}, progress
+            def poses():
+                S, out = M.last_state, {}
+                for p in full.parts:
+                    n = own.get(p.name, p.name); i = names_i[n]; r0, A0 = at0.setdefault(n, (S.r[i].copy(), S.A[i].copy())); T = np.eye(4); T[:3, :3] = S.A[i] @ A0.T; T[:3, 3] = S.r[i] - T[:3, :3] @ r0; out[p.name] = T
+                return out
+            def progress(t, te):
+                if not at0: poses()                           # the first call is for the start
+                live(poses); return user(t, te) if user else False
         dof, red = M.dof()
         rep = M.redundancy_report()
         snaps = []; slow = None
@@ -242,7 +255,7 @@ class NativeEngine(Engine):
         if self.rigid or self.limits:
             if self.contacts: raise ValueError("use either rigid or elastic contact in one study, not both" if self.rigid else "joint limits are rigid stops and need rigid contact, not elastic contact")
             if flex: raise ValueError("bushings need elastic contact: rigid contact works with rigid joints only" if self.rigid else "joint limits are rigid stops and do not work together with bushings")
-            h = 2.5e-4
+            h = 2.5e-4 * SUBSTEP[acc]
             for f in M.forces:                  # short enough for the stiffest spring or damper
                 if isinstance(f, SpringDamper):
                     m = 0.1 * min(M.bodies[b].mass for b in (f.i, f.j) if not M.bodies[b].fixed)
@@ -253,13 +266,13 @@ class NativeEngine(Engine):
             if any(getattr(f, "refs", False) for f in M.forces): slow = f"A force uses results in its expression. This solver takes fixed steps of {h * 1e3:.3g} ms; if such a force is stiff (IMPACT, BISTOP), compare with a run without rigid contact and limits."
             res, hits, st = simulate_rigid(M, self.shapes, self.rigid, t_end, dt, h, progress, self.events, self.limits)
         elif self.contacts:                     # stiff: implicit integrator, steps short enough not to miss a contact
-            res = M.simulate_stiff(t_end, dt, callback=cb, events=self.events, step_limit=lambda S, a, al: min(c.max_step(S, a, al) for c in self.contacts))
+            res = M.simulate_stiff(t_end, dt, rtol=1e-5 * tol, atol=1e-7 * tol, callback=cb, events=self.events, step_limit=lambda S, a, al: min(c.max_step(S, a, al) for c in self.contacts))
         elif M.friction and not flex:
-            res = M.simulate_stiff(t_end, dt, rtol=1e-7, atol=1e-10, atol_v=1e-8, jac_step=1e-7, callback=cb, events=self.events)
+            res = M.simulate_stiff(t_end, dt, rtol=1e-7 * tol, atol=1e-10 * tol, atol_v=1e-8, jac_step=1e-7, callback=cb, events=self.events)
         elif flex:
-            res = M.simulate_stiff(t_end, dt, rtol=1e-6, atol=1e-9, atol_v=1e-7, jac_step=1e-7, callback=cb, events=self.events)
+            res = M.simulate_stiff(t_end, dt, rtol=1e-6 * tol, atol=1e-9 * tol, atol_v=1e-7, jac_step=1e-7, callback=cb, events=self.events)
         else:
-            res = M.simulate(t_end, dt, callback=cb, events=self.events)
+            res = M.simulate(t_end, dt, rtol=1e-9 * tol, atol=1e-11 * tol, callback=cb, events=self.events)
         T, N = len(res.frames), len(M.bodies)
         r = np.array([f.S.r for f in res.frames]); q = np.array([f.S.q for f in res.frames])
         v = np.array([f.S.v for f in res.frames]); w = np.array([f.S.w for f in res.frames])

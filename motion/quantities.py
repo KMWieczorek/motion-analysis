@@ -1,11 +1,13 @@
 """Result catalogue (modelled on the SolidWorks 'Results and Plots' categories) -> plot curves."""
 from __future__ import annotations
 
+import math
+
 import numpy as np
 
 from .core import quat_to_mat
 from .engine import RunResult
-from .scene import GROUND, LINEAR
+from .scene import GROUND, LINEAR, UNITS
 
 COMPONENTS = ("X", "Y", "Z", "Magnitude")
 ALL = "(all parts)"
@@ -117,7 +119,28 @@ SENSOR_VALUES = ("largest", "smallest", "average", "root mean square", "last val
 ALERTS = ("above", "below", "between", "not between")
 
 
+UNIT = {"mm": 1.0, "m": 1e-3, "in": 1 / 25.4, "N": 1.0, "kN": 1e-3, "lbf": 1 / 4.4482216152605, "N·m": 1.0, "N·mm": 1e3, "lbf·in": 1 / (4.4482216152605 * 0.0254),
+        "deg": 1.0, "rad": math.pi / 180, "rad/s": 1.0, "deg/s": 180 / math.pi, "rpm": 30 / math.pi}      # per mm, N, N·m, deg, rad/s. Inch and pound-force: NIST SP 811
+CHOICES = {"length": ("mm", "m", "in"), "force": ("N", "kN", "lbf"), "moment": ("N·m", "N·mm", "lbf·in"), "angle": ("deg", "rad"), "angular speed": ("rad/s", "deg/s", "rpm")}
+
+
+def in_units(units, unit):
+    """(factor, name) that turns a value in the unit of evaluate() into the chosen units. Energy, power, momentum, mass and inertia stay in SI."""
+    kind = {"mm": "length", "mm/s": "length", "mm/s²": "length", "N": "force", "N·m": "moment", "deg": "angle", "rad/s": "angular speed", "rad/s²": "angular speed"}.get(unit)
+    if kind is None: return 1.0, unit
+    u = units.get(kind, UNITS[kind])
+    if unit == "rad/s²": u = "rad/s" if u == "rad/s" else "deg/s"; return UNIT[u], u + "²"         # no rpm per second
+    return UNIT[u], u + (unit[2:] if kind == "length" else "")
+
+
 def curve(res, project, c):
+    """The curve in the units chosen for the study."""
+    t, y, lab = raw_curve(res, project, c); i = lab.rfind("(")
+    if i < 0 or not lab.endswith(")"): return t, y, lab
+    k, u = in_units(project.scene.settings["units"], lab[i + 1:-1]); return t, np.asarray(y, float) * k, f"{lab[:i]}({u})"
+
+
+def raw_curve(res, project, c):
     """(t, y, label) of a stored curve: dict(category, name, target, comp and the optional arguments of evaluate)."""
     c = dict(c); return evaluate(res, project, c.pop("category"), c.pop("name"), c.pop("target"), c.pop("comp", "Magnitude"), **c)
 
@@ -217,7 +240,8 @@ def evaluate(res: RunResult, project, category: str, name: str, target: str, com
             return t, res.reflected[target], f"Reflected load {'mass' if lin else 'inertia'} [{target}] ({'kg' if lin else 'kg·m²'})"
         if name == "Motor power":
             return t, res.motor_power[target], f"Motor power [{target}] (W)"
-        return t, y, f"Motor effort [{target}] (N·m or N)"
+        lin = project.scene.joint(target).kind in LINEAR
+        return t, y, f"Motor {'force' if lin else 'torque'} [{target}] ({'N' if lin else 'N·m'})"
     y = np.zeros(len(t))
     for p in project.scene.parts:
         if p.fixed or target not in ("", ALL, p.name): continue

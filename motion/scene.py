@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import json
+import os
+from pathlib import Path
 from dataclasses import dataclass, field, asdict, replace
 
 import numpy as np
@@ -144,11 +146,12 @@ class EventDef:
     """Task of an event-based study, see motion/events.py. SI units, points in world axes at t = 0.
     trigger: kind = time (at) | event (event, when start/end) | joint (joint, value, when above/below) | distance (part_a, point_a, part_b, point_b,
     value, when below/above) | line (part, point, direction, range, when on/off) | interference (part_a, part_b, when on/off, min_depth); delay (s).
-    action: on = motor | force | joint | study; target; op = on/off/change/stop/move; value; duration; profile."""
+    action: on = motor | force | joint | study; target; op = on/off/change/accelerate/stop/move; value; duration; profile."""
     name: str
     trigger: dict = field(default_factory=lambda: {"kind": "time", "at": 0.0})
     action: dict = field(default_factory=lambda: {"on": "study"})
     repeat: bool = False
+    note: str = ""
 
 
 @dataclass
@@ -189,6 +192,29 @@ class SensorDef:
     high: float = 0.0
 
 
+ACCURACY = {"normal": 1.0, "high": 0.1, "very high": 0.01}        # factor on the tolerances of the integrators; steps of rigid contact: SUBSTEP
+SUBSTEP = {"normal": 1.0, "high": 0.5, "very high": 0.25}
+UNITS = {"length": "mm", "force": "N", "moment": "N·m", "angle": "deg", "angular speed": "rad/s"}
+
+
+def default_settings(): return {"accuracy": "normal", "mesh_tol": 0.02, "live": True, "units": dict(UNITS)}       # mesh_tol: mm, distance of the contact triangles from curved faces. live: show the motion while it is calculated
+
+
+def defaults_file(): return Path(os.environ.get("MOTION_SETTINGS") or Path.home() / ".motion-analysis" / "settings.json")
+
+
+def save_defaults(s): f = defaults_file(); f.parent.mkdir(parents=True, exist_ok=True); f.write_text(json.dumps(s, indent=1, ensure_ascii=False), encoding="utf-8")
+
+
+def load_defaults():
+    """Settings for a new study: those the user saved as defaults, else the program's own."""
+    f = defaults_file(); return _settings(json.loads(f.read_text(encoding="utf-8")) if f.exists() else None)
+
+
+def _settings(d):
+    s = default_settings(); u = {**s["units"], **(d or {}).get("units", {})}; return {**s, **(d or {}), "units": u}
+
+
 @dataclass
 class Scene:
     step_path: str = ""
@@ -204,6 +230,7 @@ class Scene:
     groups: list[GroupDef] = field(default_factory=list)
     csys: list[CsysDef] = field(default_factory=list)
     sensors: list[SensorDef] = field(default_factory=list)
+    settings: dict = field(default_factory=default_settings)
     curves: list = field(default_factory=list)       # curves of the plot, see quantities.curve
     collision: dict = field(default_factory=dict)   # part name -> {'v','f'} closed mesh, world axes at t0, origin at COM. Rebuilt from CAD, not saved.
 
@@ -222,7 +249,7 @@ class Scene:
     def from_json(text):
         d = json.loads(text)
         sc = Scene(d["step_path"], [PartDef(**p) for p in d["parts"]], [], [ForceDef(**f) for f in d["forces"]], d["t_end"], d["dt"],
-                   [CouplingDef(**c) for c in d.get("couplings", [])], d.get("flex_mode", "off"), d.get("flex", dict(BUSHING)), [EventDef(**e) for e in d.get("events", [])], [GroupDef(**g) for g in d.get("groups", [])], [CsysDef(**c) for c in d.get("csys", [])], [SensorDef(**c) for c in d.get("sensors", [])], d.get("curves", []))
+                   [CouplingDef(**c) for c in d.get("couplings", [])], d.get("flex_mode", "off"), d.get("flex", dict(BUSHING)), [EventDef(**e) for e in d.get("events", [])], [GroupDef(**g) for g in d.get("groups", [])], [CsysDef(**c) for c in d.get("csys", [])], [SensorDef(**c) for c in d.get("sensors", [])], _settings(d.get("settings")), d.get("curves", []))
         for j in d["joints"]:
             m = j.pop("motor")
             sc.joints.append(JointDef(**j, motor=MotorDef(**m) if m else None))

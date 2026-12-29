@@ -8,7 +8,10 @@ import numpy as np
 from PySide6.QtCore import QTimer, Signal
 from PySide6 import QtCore, QtWidgets as W
 
-from .events import SHAPES
+from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
+from matplotlib.figure import Figure
+
+from .events import SHAPES, save_task_table, task_table
 from .core import perpendicular_pair
 from .engine import exponents
 from .friction import FIELDS, JointFriction
@@ -17,8 +20,8 @@ from .interference import Checker
 from . import materials
 from .expressions import FUNCTIONS, UNITS
 from .path import Path
-from .quantities import ALERTS, SENSOR_VALUES
-from .scene import CsysDef, SensorDef, LIMITS, LINEAR, load_function, save_function, EventDef, GroupDef, JointDef, MotorDef, ForceDef, CouplingDef, GROUND, JOINT_KINDS, MOTOR_JOINTS, COUPLING_KINDS, BUSHING, MOTOR_KINDS, QUANTITIES, FORCE_PROFILES, force_function
+from .quantities import ALERTS, CHOICES, SENSOR_VALUES
+from .scene import ACCURACY, CsysDef, SensorDef, LIMITS, LINEAR, load_function, save_function, EventDef, GroupDef, JointDef, MotorDef, ForceDef, CouplingDef, GROUND, JOINT_KINDS, MOTOR_JOINTS, COUPLING_KINDS, BUSHING, MOTOR_KINDS, QUANTITIES, FORCE_PROFILES, force_function
 
 
 def _spin(lo=-1e9, hi=1e9, val=0.0, dec=6, suffix=""):
@@ -247,6 +250,52 @@ class SensorDialog(W.QDialog):
         if s.name in [x.name for x in self.sc.sensors if x is not self.old]: self.err.setText("This name is already used."); return
         if s.alert in ("between", "not between") and s.low > s.high: self.err.setText("The lower limit is above the upper one."); return
         self.accept()
+
+
+class SettingsDialog(W.QDialog):
+    """Study settings: accuracy, contact shapes, units, defaults."""
+    def __init__(self, parent, s):
+        super().__init__(parent); self.setWindowTitle("Study settings"); self.setObjectName("SettingsDialog"); f = W.QFormLayout(self); self.old = s
+        self.acc = W.QComboBox(); self.acc.setObjectName("set_accuracy"); self.acc.addItems(list(ACCURACY)); self.acc.setCurrentText(s["accuracy"]); self.mesh = _spin(0.001, 10, s["mesh_tol"], 3, " mm"); self.mesh.setObjectName("set_mesh")
+        self.live = W.QCheckBox("Show the motion while it is calculated"); self.live.setObjectName("set_live"); self.live.setChecked(s["live"]); f.addRow("Accuracy", self.acc); f.addRow("Contact shapes within", self.mesh); f.addRow("", self.live)
+        n = W.QLabel("High and very high tighten the error limits 10 and 100 times; rigid contact takes steps 2 and 4 times shorter. Contact uses triangles; this is how far they may lie from curved faces. Smaller values take longer."); n.setWordWrap(True); f.addRow(n)
+        f.addRow(W.QLabel("<b>Units of plots, sensors and the CSV file</b>")); self.u = {}
+        for k, v in CHOICES.items(): c = W.QComboBox(); c.setObjectName("set_" + k.replace(" ", "_")); c.addItems(v); c.setCurrentText(s["units"][k]); f.addRow(k.capitalize(), c); self.u[k] = c
+        n = W.QLabel("Input fields keep mm, N and the units shown in them. Energy, power, momentum, mass and inertia stay in SI units, and so does the loads file for FEA."); n.setWordWrap(True); f.addRow(n)
+        self.keep = W.QCheckBox("Use as defaults for new studies"); self.keep.setObjectName("set_default"); f.addRow("", self.keep); _buttons(self, f)
+
+    def _ok(self): self.accept()
+    def result(self): return {**self.old, "accuracy": self.acc.currentText(), "mesh_tol": self.mesh.value(), "live": self.live.isChecked(), "units": {k: c.currentText() for k, c in self.u.items()}}
+
+
+class EventChart(W.QDialog):
+    """Task table and time chart of all events. Stays open beside the main window."""
+    edit = Signal(str)
+
+    def __init__(self, parent):
+        super().__init__(parent); self.setWindowTitle("Events: table and chart"); self.setObjectName("EventChart"); self.resize(1050, 480); v = W.QVBoxLayout(self); sp = W.QSplitter(QtCore.Qt.Vertical); v.addWidget(sp); self.data = []
+        self.table = W.QTableWidget(); self.table.setObjectName("event_table"); self.table.setEditTriggers(W.QAbstractItemView.NoEditTriggers); self.table.setSelectionBehavior(W.QAbstractItemView.SelectRows); sp.addWidget(self.table)
+        self.table.cellDoubleClicked.connect(lambda r, c: self.edit.emit(self.data[r]["Name"])); self.fig = Figure(figsize=(8, 2.4), facecolor="#2b2d31"); self.canvas = FigureCanvasQTAgg(self.fig); self.canvas.setObjectName("event_canvas"); self.canvas.setMinimumHeight(150); sp.addWidget(self.canvas)
+        h = W.QHBoxLayout(); v.addLayout(h); self.msg = W.QLabel(); self.msg.setObjectName("event_msg"); self.msg.setWordWrap(True); h.addWidget(self.msg, 1); b = W.QPushButton("Export table…"); b.setObjectName("event_export"); b.clicked.connect(lambda: self.export()); h.addWidget(b); c = W.QPushButton("Close"); c.setObjectName("event_close"); c.clicked.connect(self.close); h.addWidget(c)
+
+    def show_events(self, scene, res):
+        log = res.events if res is not None else []; self.data = rows = task_table(scene, log); keys = list(rows[0]) if rows else []; T = self.table; T.setRowCount(len(rows)); T.setColumnCount(len(keys)); T.setHorizontalHeaderLabels(keys)
+        for i, r in enumerate(rows):
+            for j, k in enumerate(keys): x = r[k]; T.setItem(i, j, W.QTableWidgetItem(", ".join(f"{q:.4f}" for q in x) if isinstance(x, list) else f"{x:g}" if isinstance(x, float) else str(x)))
+        T.resizeColumnsToContents(); [T.setColumnWidth(j, T.columnWidth(j) + 22) for j in range(len(keys))]; self.fig.clear(); ax = self.ax = self.fig.add_subplot(111); ax.set_facecolor("#1f2023"); ax.tick_params(colors="#ddd"); [s.set_color("#666") for s in ax.spines.values()]; ax.grid(True, axis="x", color="#3a3d44"); ax.set_axisbelow(True)
+        end = float(res.t[-1]) if res is not None else scene.t_end; ax.set_xlim(0, end); ax.set_ylim(len(rows) - .5, -.5); ax.set_yticks(range(len(rows)), [r["Name"] for r in rows]); ax.set_xlabel("Time (s)", color="#ddd"); self.bars = []
+        for i, r in enumerate(rows):
+            for a, b in zip(r["Start (s)"], r["End (s)"]):
+                if b > a: ax.barh(i, b - a, left=a, height=.55, color="#0b72e0")
+                ax.plot([a], [i], "D", ms=7, color="#ffd400", clip_on=False); self.bars.append((r["Name"], a, b))
+        self.fig.tight_layout(); self.canvas.draw_idle(); idle = [r["Name"] for r in rows if not r["Start (s)"]]
+        self.msg.setText("There are no events yet." if not rows else "Solve to see when the events happen. Double-click a line to change it." if res is None else "Double-click a line to change it." + (f" Did not happen in this run: {', '.join(idle)}." if idle else ""))
+
+    def export(self, path=None):
+        if path is None: path, _ = W.QFileDialog.getSaveFileName(self, "Export task table", "events.csv", "CSV (*.csv)")
+        if not path: return
+        try: save_task_table(path, self.data); self.msg.setText(f"Written: {path}")
+        except OSError as ex: self.msg.setText(f"Could not write the file: {ex}")
 
 
 class ArrowDialog(W.QDialog):
@@ -994,7 +1043,7 @@ class EventDialog(W.QDialog):
     WHEN = {"event": (("start", "starts"), ("end", "ends")), "joint": (("above", "rises to the value"), ("below", "falls to the value")), "distance": (("below", "gets as small as"), ("above", "gets as large as")),
             "line": (("on", "part enters the line"), ("off", "part leaves the line")), "interference": (("on", "overlap begins"), ("off", "overlap ends"))}
     AC = {"motor": "Motor", "force": "Force or torque", "joint": "Joint", "study": "Stop the study"}
-    OP = {"motor": (("change", "change speed to"), ("move", "move by"), ("stop", "stop and hold"), ("on", "on (its own motion)"), ("off", "off (joint moves freely)")),
+    OP = {"motor": (("change", "change speed to"), ("accelerate", "accelerate to"), ("move", "move by"), ("stop", "stop and hold"), ("on", "on (its own motion)"), ("off", "off (joint moves freely)")),
           "force": (("on", "on"), ("off", "off"), ("change", "change to")), "joint": (("off", "off (release)"), ("on", "on (lock again)")), "study": ()}
 
     def __init__(self, parent, scene, e: EventDef | None = None, next_name="Event1"):
@@ -1009,7 +1058,8 @@ class EventDialog(W.QDialog):
         self.ac = C(self.AC.values(), "event_action"); self.tg = C(n="event_target"); self.op = C(n="event_op"); self.v = _spin(val=0.0); self.dur = _spin(0, 1e6, 0.1, suffix=" s"); self.shape = C(SHAPES, "event_profile"); self.shape.setCurrentText("Cubic")
         self.note = W.QLabel(); self.note.setWordWrap(True); self.err = W.QLabel(); self.err.setWordWrap(True); self.err.setObjectName("event_error"); self.err.setStyleSheet("color:#ff8a80")
         head = lambda t: W.QLabel(f"<b>{t}</b>")
-        self.rows = [("", "Name", self.name), ("", head("When"), None), ("", "Trigger", self.tr), ("time", "Time", self.at), ("event", "Event", self.ev), ("joint", "Joint", self.joint), ("distance", "Point 1 on", self.pa), ("distance", "at (start pose)", self.pta),
+        self.descr = W.QLineEdit(e.note if e else ""); self.descr.setObjectName("event_note")
+        self.rows = [("", "Name", self.name), ("", "Description", self.descr), ("", head("When"), None), ("", "Trigger", self.tr), ("time", "Time", self.at), ("event", "Event", self.ev), ("joint", "Joint", self.joint), ("distance", "Point 1 on", self.pa), ("distance", "at (start pose)", self.pta),
                      ("distance line interference", "Part", self.pb), ("distance", "Point 2 at (start pose)", self.ptb), ("line", "Line starts at", self.pt), ("line", "Direction", self.dir), ("line", "Length", self.range),
                      ("event joint distance line interference", "Condition", self.when), ("joint", "Value", self.val), ("distance", "Distance", self.dist), ("interference", "Ignore overlap thinner than", self.depth),
                      ("event joint distance line interference", "Delay", self.delay), ("event joint distance line interference", "", self.repeat), ("", head("Then"), None), ("", "Act on", self.ac)]
@@ -1039,15 +1089,16 @@ class EventDialog(W.QDialog):
         self.err.clear(); k, o, op = self.k(), self.on(), self._key(self.op, self.OP[self.on()])
         for ks, _, w in self.rows:
             if ks: self.form.setRowVisible(w, k in ks.split())
-        self.form.setRowVisible(self.tg, o != "study"); self.form.setRowVisible(self.op, o != "study"); self.form.setRowVisible(self.v, op in ("change", "move"))
-        for w in (self.dur, self.shape): self.form.setRowVisible(w, op in ("change", "move") or (o == "motor" and op == "stop"))
+        self.form.setRowVisible(self.tg, o != "study"); self.form.setRowVisible(self.op, o != "study"); self.form.setRowVisible(self.v, op in ("change", "accelerate", "move"))
+        for w in (self.dur, self.shape): self.form.setRowVisible(w, op in ("change", "accelerate", "move") or (o == "motor" and op == "stop"))
         self.val.setSuffix(" mm" if self._lin(self.joint.currentText()) else " deg"); lin = self._lin(self.tg.currentText())
-        self.v.setSuffix(" N or N·m" if o == "force" else (" mm" if lin else " deg") if op == "move" else (" mm/s" if lin else " rpm"))
+        self.v.setSuffix(" N or N·m" if o == "force" else (" mm" if lin else " deg") if op == "move" else (" mm/s²" if lin else " deg/s²") if op == "accelerate" else (" mm/s" if lin else " rpm"))
         self.note.setText("A motor, force or joint whose first event in the list is 'on' is off until then." if op == "on" else
+                          "The acceleration goes from its present value to this one within the duration and then stays, until another event changes the motor." if op == "accelerate" else
                           "A duration of 0 makes the speed jump, which needs an infinite force. That force is missing from the results." if o == "motor" and op in ("change", "stop", "move") else "")
         self.adjustSize()
 
-    def _unit(self, o, op, tg): return 1.0 if o == "force" else 1e-3 if self._lin(tg) else math.pi / 180 if op == "move" else 2 * math.pi / 60
+    def _unit(self, o, op, tg): return 1.0 if o == "force" else 1e-3 if self._lin(tg) else math.pi / 180 if op in ("move", "accelerate") else 2 * math.pi / 60
 
     def _load(self, e):
         t, a = e.trigger, e.action; k = t["kind"]; self.tr.setCurrentIndex(list(self.TR).index(k)); self._trig(); w = [x for x, _ in self.WHEN.get(k, ())]
@@ -1085,9 +1136,9 @@ class EventDialog(W.QDialog):
         o = self.on(); a = {"on": o}
         if o != "study":
             op = self._key(self.op, self.OP[o]); tg = self.tg.currentText(); a.update(target=tg, op=op)
-            if op in ("change", "move"): a["value"] = self.v.value() * self._unit(o, op, tg)
-            if op in ("change", "move") or (o == "motor" and op == "stop"): a.update(duration=self.dur.value(), profile=self.shape.currentText())
-        return EventDef(self.name.text().strip(), t, a, self.repeat.isChecked() and k != "time")
+            if op in ("change", "accelerate", "move"): a["value"] = self.v.value() * self._unit(o, op, tg)
+            if op in ("change", "accelerate", "move") or (o == "motor" and op == "stop"): a.update(duration=self.dur.value(), profile=self.shape.currentText())
+        return EventDef(self.name.text().strip(), t, a, self.repeat.isChecked() and k != "time", self.descr.text().strip())
 
 
 class CollisionDialog(W.QDialog):

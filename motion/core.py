@@ -995,7 +995,7 @@ class Model:
             if ev is not None and ev.stopped is not None and (ev.stopped < t or k == 0): break
             S = self.unpack(y)
             a, al, lam, _ = self.dynamics(S, t)
-            res.frames.append(Frame(t, S, a, al, lam, frozenset(self.off)))
+            res.frames.append(Frame(t, S, a, al, lam, frozenset(self.off))); self.last_state = S
             if callback is not None and callback(t, t_end):
                 res.cancelled = True
                 break
@@ -1015,7 +1015,7 @@ class Model:
         ts = np.arange(0.0, t_end + 0.5 * dt, dt)
         def frame(t, y):
             S = self.unpack(y); a, al, lam, _ = self.dynamics(S, t)
-            res.frames.append(Frame(t, S, a, al, lam, frozenset(self.off), self.last_friction))
+            res.frames.append(Frame(t, S, a, al, lam, frozenset(self.off), self.last_friction)); self.last_state = S
             res.cancelled = bool(callback is not None and callback(t, t_end))
             return res.cancelled
         ev = events
