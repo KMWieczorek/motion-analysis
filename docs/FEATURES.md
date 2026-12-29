@@ -142,7 +142,11 @@ Sensors from results (max, min, average, RMS, value at time) with alert conditio
 Built: all result types in the table; several curves on one plot, CSV export, moving marker, zoom, reference part. Position, velocity and
 acceleration can be seen from another part: that observer turns with the part, and the axes are the part's axes, which equal the world axes at the start. Angles start at zero in the
 start pose. Own choices where the help gives no formula: Rodrigues parameters = axis x tan(angle / 2); projection angle = angle of the part's next axis seen along the chosen axis;
-the third point of a 3-point angle is its corner; radial velocity is along the line from the reference point. **Not built**: sensors, vector arrows other than reaction force, plot against frame number or another result, own coordinate systems, most plot properties.
+the third point of a 3-point angle is its corner; radial velocity is along the line from the reference point. **Not built**: most plot properties.
+Sensors watch one curve: largest, smallest, average, root mean square, last value or value at a time (average and root mean square are over time, trapezoid rule between output steps),
+with an alert above, below, between or not between limits. Arrows: reaction force and moment, contact force, displacement, velocity, acceleration, angular velocity; each kind has its own scale.
+Plots against time, frame number or another curve. Own coordinate systems, fixed or moving with a part, give the components of positions, velocities, accelerations, momentum and forces;
+only the directions turn: a velocity in moving axes is still the velocity seen from the ground, unless "Seen from part" is set. Curves, sensors and coordinate systems are saved with the study.
 
 ## 9. Other analyses
 

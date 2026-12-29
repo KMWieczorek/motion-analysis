@@ -159,6 +159,37 @@ class GroupDef:
 
 
 @dataclass
+class CsysDef:
+    """Own coordinate system for plots: drawn at t = 0 in world axes, moves with `part` (or stays fixed to the ground)."""
+    name: str
+    part: str = GROUND
+    origin: list = field(default_factory=lambda: [0.0, 0.0, 0.0])
+    z: list = field(default_factory=lambda: [0.0, 0.0, 1.0])
+    x: list = field(default_factory=lambda: [1.0, 0.0, 0.0])
+
+    def axes(self):
+        """Columns X, Y, Z. X is the given direction without its part along Z."""
+        z = np.array(self.z, float); n = np.linalg.norm(z)
+        if n == 0: raise ValueError(f"coordinate system '{self.name}': the Z direction is zero")
+        z = z / n; x = np.array(self.x, float); m = np.linalg.norm(x); x = x - (x @ z) * z; n = np.linalg.norm(x)
+        if n <= 1e-6 * m or m == 0: raise ValueError(f"coordinate system '{self.name}': the X direction is zero or along Z")
+        x = x / n; return np.column_stack([x, np.cross(z, x), z])
+
+
+@dataclass
+class SensorDef:
+    """One number from a result curve, checked against limits after every run. what: see quantities.SENSOR_VALUES; at: time (s) for 'value at a time'.
+    alert: '' or one of quantities.ALERTS; low, high: limits in the unit of the curve ('above' uses low, 'below' uses high)."""
+    name: str
+    curve: dict = field(default_factory=dict)            # see quantities.curve
+    what: str = "largest"
+    at: float = 0.0
+    alert: str = ""
+    low: float = 0.0
+    high: float = 0.0
+
+
+@dataclass
 class Scene:
     step_path: str = ""
     parts: list[PartDef] = field(default_factory=list)
@@ -171,6 +202,9 @@ class Scene:
     flex: dict = field(default_factory=lambda: dict(BUSHING))
     events: list[EventDef] = field(default_factory=list)
     groups: list[GroupDef] = field(default_factory=list)
+    csys: list[CsysDef] = field(default_factory=list)
+    sensors: list[SensorDef] = field(default_factory=list)
+    curves: list = field(default_factory=list)       # curves of the plot, see quantities.curve
     collision: dict = field(default_factory=dict)   # part name -> {'v','f'} closed mesh, world axes at t0, origin at COM. Rebuilt from CAD, not saved.
 
     def joint(self, name): return next(j for j in self.joints if j.name == name)
@@ -188,7 +222,7 @@ class Scene:
     def from_json(text):
         d = json.loads(text)
         sc = Scene(d["step_path"], [PartDef(**p) for p in d["parts"]], [], [ForceDef(**f) for f in d["forces"]], d["t_end"], d["dt"],
-                   [CouplingDef(**c) for c in d.get("couplings", [])], d.get("flex_mode", "off"), d.get("flex", dict(BUSHING)), [EventDef(**e) for e in d.get("events", [])], [GroupDef(**g) for g in d.get("groups", [])])
+                   [CouplingDef(**c) for c in d.get("couplings", [])], d.get("flex_mode", "off"), d.get("flex", dict(BUSHING)), [EventDef(**e) for e in d.get("events", [])], [GroupDef(**g) for g in d.get("groups", [])], [CsysDef(**c) for c in d.get("csys", [])], [SensorDef(**c) for c in d.get("sensors", [])], d.get("curves", []))
         for j in d["joints"]:
             m = j.pop("motor")
             sc.joints.append(JointDef(**j, motor=MotorDef(**m) if m else None))

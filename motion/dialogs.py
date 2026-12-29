@@ -17,7 +17,8 @@ from .interference import Checker
 from . import materials
 from .expressions import FUNCTIONS, UNITS
 from .path import Path
-from .scene import LIMITS, LINEAR, load_function, save_function, EventDef, GroupDef, JointDef, MotorDef, ForceDef, CouplingDef, GROUND, JOINT_KINDS, MOTOR_JOINTS, COUPLING_KINDS, BUSHING, MOTOR_KINDS, QUANTITIES, FORCE_PROFILES, force_function
+from .quantities import ALERTS, SENSOR_VALUES
+from .scene import CsysDef, SensorDef, LIMITS, LINEAR, load_function, save_function, EventDef, GroupDef, JointDef, MotorDef, ForceDef, CouplingDef, GROUND, JOINT_KINDS, MOTOR_JOINTS, COUPLING_KINDS, BUSHING, MOTOR_KINDS, QUANTITIES, FORCE_PROFILES, force_function
 
 
 def _spin(lo=-1e9, hi=1e9, val=0.0, dec=6, suffix=""):
@@ -43,12 +44,14 @@ def read_table(name, columns):
 
 
 class Vec3(W.QWidget):
-    def __init__(self, vals=(0, 0, 0), suffix="", name=""):
+    def __init__(self, vals=(0, 0, 0), suffix="", name="", stacked=False):
+        """stacked: one below the other, for narrow panels."""
         super().__init__()
-        lay = W.QHBoxLayout(self); lay.setContentsMargins(0, 0, 0, 0)
+        lay = (W.QVBoxLayout if stacked else W.QHBoxLayout)(self); lay.setContentsMargins(0, 0, 0, 0)
         self.s = [_spin(val=v, suffix=suffix) for v in vals]
         for k, w in zip("xyz", self.s):
             w.setObjectName(f"{name}_{k}"); lay.addWidget(w)
+            if stacked: w.setPrefix(k.upper() + "  "); w.setMinimumWidth(120)
 
     def get(self): return [w.value() for w in self.s]
     def set(self, v):
@@ -178,6 +181,85 @@ class GroupDialog(W.QDialog):
         self.accept()
 
     def result(self): return GroupDef(self.name.text().strip() or "Group", [n for n, c in self.checks.items() if c.isChecked()])
+
+
+def _buttons(d, f):
+    d.err = W.QLabel(); d.err.setObjectName("dialog_error"); d.err.setWordWrap(True); d.err.setStyleSheet("color:#ff8a80"); f.addRow(d.err)
+    bb = W.QDialogButtonBox(W.QDialogButtonBox.Ok | W.QDialogButtonBox.Cancel); bb.accepted.connect(d._ok); bb.rejected.connect(d.reject); f.addRow(bb)
+
+
+class CsysDialog(W.QDialog):
+    """Own coordinate system for the components of plots."""
+    def __init__(self, parent, scene, csys=None, request_pick=None, next_name="Axes1"):
+        super().__init__(parent); self.setWindowTitle("Coordinate system"); self.setObjectName("CsysDialog"); f = W.QFormLayout(self); self.sc, self.old, self.request_pick = scene, csys, request_pick; c = csys or CsysDef(next_name)
+        self.name = W.QLineEdit(c.name); self.part = W.QComboBox(); self.part.setObjectName("csys_part"); self.part.addItems([GROUND] + [p.name for p in scene.parts]); self.part.setCurrentText(c.part)
+        self.origin = Vec3(np.array(c.origin) * 1e3, " mm", "csys_origin"); self.z = Vec3(c.z, name="csys_z"); self.x = Vec3(c.x, name="csys_x"); b = W.QPushButton("Origin and Z from a face in the 3D view…"); b.setObjectName("csys_pick"); b.clicked.connect(self._pick)
+        for l, w in (("Name", self.name), ("Moves with", self.part), ("Origin (world, t=0)", self.origin), ("Z direction (world, t=0)", self.z), ("X direction (world, t=0)", self.x), ("", b)): f.addRow(l, w)
+        n = W.QLabel("X is turned to be at right angles to Z. Used for the components in plots (\"Components in\")."); n.setWordWrap(True); f.addRow(n); _buttons(self, f)
+
+    def _pick(self):
+        if not self.request_pick: return
+        def done(info, part):
+            if info is not None:
+                self.origin.set(np.array(info.point) * 1e3); self.z.set(info.axis)
+                if part: self.part.setCurrentText(part)
+                if abs(np.dot(info.axis, self.x.get())) > 0.999 * np.linalg.norm(self.x.get()): self.x.set(perpendicular_pair(np.array(info.axis, float))[0])
+            self.show(); self.raise_()
+        self.hide(); self.request_pick(done)
+
+    def result(self): return CsysDef(self.name.text().strip() or "Axes", self.part.currentText(), (np.array(self.origin.get()) * 1e-3).tolist(), list(self.z.get()), list(self.x.get()))
+
+    def _ok(self):
+        c = self.result()
+        if c.name in [x.name for x in self.sc.csys if x is not self.old]: self.err.setText("This name is already used."); return
+        try: c.axes()
+        except ValueError as ex: self.err.setText(str(ex)); return
+        self.accept()
+
+
+class SensorDialog(W.QDialog):
+    """A number from a curve, with an alert."""
+    def __init__(self, parent, scene, curves, value, sensor=None, next_name="Sensor1"):
+        """curves: [(stored curve, label)]; value(SensorDef) -> (value, alert, label) for the last run."""
+        super().__init__(parent); self.setWindowTitle("Sensor"); self.setObjectName("SensorDialog"); f = W.QFormLayout(self); self.sc, self.old, self.value = scene, sensor, value; self.cs = list(curves); s = sensor or SensorDef(next_name)
+        if sensor and sensor.curve not in [c for c, _ in self.cs]: self.cs.insert(0, (sensor.curve, f"{sensor.curve.get('name')} {sensor.curve.get('comp', '')} [{sensor.curve.get('target')}]"))
+        self.name = W.QLineEdit(s.name); self.curve = W.QComboBox(); self.curve.setObjectName("sensor_curve"); self.curve.addItems([l for _, l in self.cs]); self.what = W.QComboBox(); self.what.setObjectName("sensor_what"); self.what.addItems(SENSOR_VALUES); self.what.setCurrentText(s.what)
+        if sensor: self.curve.setCurrentIndex([c for c, _ in self.cs].index(sensor.curve))
+        self.at = _spin(0, 1e6, s.at, 5, " s"); self.at.setObjectName("sensor_at"); self.alert = W.QComboBox(); self.alert.setObjectName("sensor_alert"); self.alert.addItems(("no alert",) + ALERTS); self.alert.setCurrentText(s.alert or "no alert")
+        self.low = _spin(-1e12, 1e12, s.low, 6); self.low.setObjectName("sensor_low"); self.high = _spin(-1e12, 1e12, s.high, 6); self.high.setObjectName("sensor_high"); self.now = W.QLabel(); self.now.setObjectName("sensor_now"); self.now.setWordWrap(True)
+        for l, w in (("Name", self.name), ("Curve", self.curve), ("Value", self.what), ("Time", self.at), ("Alert if the value is", self.alert), ("Lower limit", self.low), ("Upper limit", self.high), ("Last run", self.now)): f.addRow(l, w)
+        self.f = f; _buttons(self, f)
+        for w in (self.curve, self.what, self.alert): w.currentIndexChanged.connect(self._refresh)
+        for w in (self.at, self.low, self.high): w.valueChanged.connect(self._refresh)
+        self._refresh()
+
+    def _refresh(self, *_):
+        a = self.alert.currentText(); self.f.setRowVisible(self.at, self.what.currentText() == "value at a time"); self.f.setRowVisible(self.low, a in ("above", "between", "not between")); self.f.setRowVisible(self.high, a in ("below", "between", "not between")); self.err.clear()
+        self.f.labelForField(self.low).setText("Limit" if a == "above" else "Lower limit"); self.f.labelForField(self.high).setText("Limit" if a == "below" else "Upper limit")
+        try: v, on, _ = self.value(self.result()); self.now.setText(f"{v:.6g}" + ("   ALERT" if on else ""))
+        except Exception as ex: self.now.setText(f"no value: {ex}")
+
+    def result(self):
+        a = self.alert.currentText(); return SensorDef(self.name.text().strip() or "Sensor", self.cs[self.curve.currentIndex()][0], self.what.currentText(), self.at.value(), "" if a == "no alert" else a, self.low.value(), self.high.value())
+
+    def _ok(self):
+        s = self.result()
+        if s.name in [x.name for x in self.sc.sensors if x is not self.old]: self.err.setText("This name is already used."); return
+        if s.alert in ("between", "not between") and s.low > s.high: self.err.setText("The lower limit is above the upper one."); return
+        self.accept()
+
+
+class ArrowDialog(W.QDialog):
+    """Which vectors are drawn in the 3D view."""
+    def __init__(self, parent, kinds, on, size):
+        """kinds: {name: colour}"""
+        super().__init__(parent); self.setWindowTitle("Arrows in the 3D view"); self.setObjectName("ArrowDialog"); f = W.QFormLayout(self); self.w = {}
+        for n, c in kinds.items():
+            w = W.QCheckBox(n); w.setObjectName("arrow_" + n.replace(" ", "_")); w.setChecked(n in on); w.setStyleSheet(f"color:{c}"); f.addRow(w); self.w[n] = w
+        self.size = _spin(1, 200, size, 1, " %"); self.size.setObjectName("arrow_size"); f.addRow("Longest arrow, of the model size", self.size)
+        n = W.QLabel("Each kind has its own scale: its largest value during the run gets the longest arrow. A displacement is drawn in its true length."); n.setWordWrap(True); f.addRow(n); _buttons(self, f)
+
+    def _ok(self): self.accept()
 
 
 class BushingDialog(W.QDialog):

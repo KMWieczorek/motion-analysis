@@ -15,12 +15,12 @@ from matplotlib.figure import Figure
 
 from . import crashlog
 from .core import quat_to_mat
-from .dialogs import JointDialog, CouplingDialog, BushingDialog, SpringDialog, ForceDialog, ContactDialog, GravityDialog, GroupDialog, PartDialog, EventDialog, CollisionDialog
+from .dialogs import ArrowDialog, CsysDialog, SensorDialog, JointDialog, CouplingDialog, BushingDialog, SpringDialog, ForceDialog, ContactDialog, GravityDialog, GroupDialog, PartDialog, EventDialog, CollisionDialog
 from .engine import NativeEngine, Engine
 from .loads import export_loads
 from .project import Project
 from .step_import import edge_path
-from .quantities import ALL, CATALOG, COMPONENTS, KINEMATIC, components, evaluate, uses_reference
+from .quantities import ALL, CATALOG, COMPONENTS, KINEMATIC, components, evaluate, uses_reference, curve, sensor
 from .expressions import offered
 from .scene import GROUND, LINEAR, ForceDef, MOTOR_JOINTS
 
@@ -102,8 +102,11 @@ class MainWindow(W.QMainWindow):
         tb2 = W.QToolBar("Results"); tb2.setObjectName("toolbar2"); tb2.setMovable(False); tb2.setToolButtonStyle(QtCore.Qt.ToolButtonTextOnly)
         self.addToolBarBreak(); self.addToolBar(tb2); tb = tb2
         self.a_play = self._act(tb, "Play", self.toggle_play, "act_play")
-        self.a_vec = self._act(tb, "Reaction vectors", self.toggle_vectors, "act_vectors"); self.a_vec.setCheckable(True)
+        self.a_vec = self._act(tb, "Show arrows", self.toggle_vectors, "act_vectors", "Show or hide the arrows chosen under Arrow types"); self.a_vec.setCheckable(True)
+        self.a_arrows = self._act(tb, "Arrow types", self.choose_arrows, "act_arrows", "Forces, moments, velocities and more")
+        self.a_sensor = self._act(tb, "Add sensor", self.add_sensor, "act_add_sensor", "Largest value, average and more of a plotted curve, with an alert")
         self.a_plot = self._act(tb, "Plots", lambda: self.plot_dock.setVisible(True), "act_plots")
+        self.a_csys = self._act(tb, "Coordinate system", self.add_csys, "act_add_csys", "Own axes for the components in plots")
         self.a_coll = self._act(tb, "Collision check", self.check_collisions, "act_collisions", "Find overlaps between parts over the solved motion")
         self.a_csv = self._act(tb, "Export CSV", self.export_csv, "act_csv")
         self.a_loads = self._act(tb, "Export loads (FEA)", self.export_loads, "act_loads", "Forces, moments, points and inertia loads of every part over time")
@@ -151,10 +154,10 @@ class MainWindow(W.QMainWindow):
         self.cat.currentTextChanged.connect(self._fill_items); self.item.currentTextChanged.connect(self._fill_targets)
         self.use_com = W.QCheckBox("Use centre of mass"); self.use_com.setChecked(True); self.use_com.setObjectName("plot_use_com")
         from .dialogs import Vec3
-        self.pt = Vec3(name="plot_pt", suffix=" mm"); self.pt.setEnabled(False)
+        self.pt = Vec3(name="plot_pt", suffix=" mm", stacked=True); self.pt.setEnabled(False)
         self.use_com.toggled.connect(lambda c: self.pt.setEnabled(not c))
         self.ref = W.QComboBox(); self.ref.setObjectName("plot_ref"); self.ref_com = W.QCheckBox("Second point: centre of mass"); self.ref_com.setChecked(True); self.ref_com.setObjectName("plot_ref_com")
-        self.pt2 = Vec3(name="plot_pt2", suffix=" mm"); self.corner = W.QComboBox(); self.corner.setObjectName("plot_corner"); self.pt3 = Vec3(name="plot_pt3", suffix=" mm")
+        self.pt2 = Vec3(name="plot_pt2", suffix=" mm", stacked=True); self.corner = W.QComboBox(); self.corner.setObjectName("plot_corner"); self.pt3 = Vec3(name="plot_pt3", suffix=" mm", stacked=True)
         self.ref_com.toggled.connect(self._plot_rows); self.ref.currentTextChanged.connect(self._plot_rows)
         def pickb(n, a): b = W.QPushButton("Pick on a face…"); b.setObjectName(n); b.clicked.connect(lambda: self._pick_plot_point(*a)); return b
         self.pick2 = pickb("plot_pick2", (self.pt2, self.ref)); self.pick3 = pickb("plot_pick3", (self.pt3, self.corner))
@@ -164,6 +167,9 @@ class MainWindow(W.QMainWindow):
         trace = W.QPushButton("Trace path in 3D"); trace.setObjectName("plot_trace"); trace.clicked.connect(self.trace_path)
         for lab, w in (("Category", self.cat), ("Result", self.item), ("Part / joint / pair", self.target), ("Component", self.comp), ("Reaction frame", self.pframe)):
             ctl.addRow(lab, w)
+        self.axes = W.QComboBox(); self.axes.setObjectName("plot_axes"); ctl.addRow("Components in", self.axes); self.against = W.QComboBox(); self.against.setObjectName("plot_x"); self.against.addItems(["Time (s)", "Frame number"]); ctl.addRow("Plot against", self.against)
+        for c in (self.axes, self.against, self.cat, self.item, self.target, self.ref, self.corner): c.setSizeAdjustPolicy(W.QComboBox.AdjustToMinimumContentsLengthWithIcon); c.setMinimumContentsLength(12)      # long curve names must not widen the panel
+        self.against.activated.connect(lambda _: self._replot())
         ctl.addRow(self.use_com); ctl.addRow("Point (world, t=0)", self.pt); ctl.addRow(pickpt)
         self.plot_ctl = ctl
         for lab, w in (("Seen from part", self.ref), ("", self.ref_com), ("Second point", self.pt2), ("", self.pick2), ("Corner on part", self.corner), ("Corner point", self.pt3), ("", self.pick3)): ctl.addRow(lab, w)
@@ -201,9 +207,9 @@ class MainWindow(W.QMainWindow):
 
     def _update_actions(self):
         has = self.project is not None
-        for a in (self.a_save, self.a_joint, self.a_coup, self.a_spring, self.a_force, self.a_contact, self.a_event, self.a_group, self.a_grav, self.a_dof, self.a_solve): a.setEnabled(has)
+        for a in (self.a_save, self.a_joint, self.a_coup, self.a_spring, self.a_force, self.a_contact, self.a_event, self.a_group, self.a_csys, self.a_grav, self.a_dof, self.a_solve): a.setEnabled(has)
         res = has and self.project.result is not None
-        for a in (self.a_play, self.a_vec, self.a_coll, self.a_csv, self.a_loads): a.setEnabled(res)
+        for a in (self.a_play, self.a_vec, self.a_arrows, self.a_sensor, self.a_coll, self.a_csv, self.a_loads): a.setEnabled(res)
         self.slider.setEnabled(res)
 
     def _draw_paths(self):
@@ -239,6 +245,14 @@ class MainWindow(W.QMainWindow):
         ft = W.QTreeWidgetItem(self.tree, [f"Forces ({len(sc.forces)})"])
         for f in sc.forces:
             it = W.QTreeWidgetItem(ft, [f"{f.name} ({dict(torsion='torsional spring', applied='action-reaction' if f.params.get('reaction') else 'applied').get(f.kind, f.kind)})"]); it.setData(0, QtCore.Qt.UserRole, ("force", f.name))
+        if sc.csys:
+            ct = W.QTreeWidgetItem(self.tree, [f"Coordinate systems ({len(sc.csys)})"])
+            for c in sc.csys: it = W.QTreeWidgetItem(ct, [f"{c.name}: on {c.part}"]); it.setData(0, QtCore.Qt.UserRole, ("csys", c.name))
+        if sc.sensors:
+            ct = W.QTreeWidgetItem(self.tree, [f"Sensors ({len(sc.sensors)})"])
+            for s in sc.sensors:
+                x, on = self.sensor_text(s); it = W.QTreeWidgetItem(ct, [x]); it.setData(0, QtCore.Qt.UserRole, ("sensor", s.name))
+                if on: it.setForeground(0, QtGui.QColor("#ff8a80"))
         if sc.events:
             et = W.QTreeWidgetItem(self.tree, [f"Events ({len(sc.events)})"])
             for e in sc.events:
@@ -276,6 +290,9 @@ class MainWindow(W.QMainWindow):
         it = self.item.currentText(); r = uses_reference(it); ang = it == "Angle from 3 points"; pt = it in KINEMATIC[:3] and self.ref.currentText() != GROUND
         for w, on in ((self.ref, r), (self.ref_com, pt), (self.pt2, ang or (pt and not self.ref_com.isChecked())), (self.pick2, ang or (pt and not self.ref_com.isChecked())), (self.corner, ang), (self.pt3, ang), (self.pick3, ang)):
             self.plot_ctl.setRowVisible(w, on)
+        cs = [c.name for c in self.project.scene.csys] if self.project else []; std = "the axes chosen above"; old = self.axes.currentText()
+        if [self.axes.itemText(k) for k in range(self.axes.count())] != [std] + cs: self.axes.clear(); self.axes.addItems([std] + cs); self.axes.setCurrentText(old if old in cs else std)
+        kind = next((e[1] for e in CATALOG[self.cat.currentText()] if e[0] == it), ""); self.plot_ctl.setRowVisible(self.axes, bool(cs) and (kind in ("joint", "contact", "jointfric") or it in KINEMATIC or "momentum" in it))
         self.plot_ctl.labelForField(self.ref).setText("Second point on" if ang else "Seen from part")
 
     # ------------------------------------------------------------------ file
@@ -293,7 +310,7 @@ class MainWindow(W.QMainWindow):
     def _set_project(self, pr):
         self.timer.stop(); self.project = pr
         self.t_end.setValue(pr.scene.t_end); self.dt.setValue(pr.scene.dt); self.flex.setCurrentIndex(FLEX.index(pr.scene.flex_mode))
-        self._show_geometry(); self._refresh_tree(); self._update_actions(); self.clear_curves()
+        self._show_geometry(); self._refresh_tree(); self._update_actions(); self.refresh_curves()
         self.slider.setRange(0, 0)
         self.statusBar().showMessage(f"{len(pr.scene.parts)} parts loaded", 5000)
 
@@ -461,6 +478,35 @@ class MainWindow(W.QMainWindow):
         sc = self.project.scene; dlg = GroupDialog(self, sc, next_name=self._next("Group", sc.groups))
         if dlg.exec(): sc.groups.append(dlg.result()); self._refresh_tree()
 
+    def add_csys(self):
+        sc = self.project.scene; dlg = CsysDialog(self, sc, None, self.request_pick, self._next("Axes", sc.csys))
+        if dlg.exec(): sc.csys.append(dlg.result()); self._refresh_tree(); self._plot_rows()
+
+    def add_sensor(self):
+        sc = self.project.scene
+        if not sc.curves: self._msg("Add the result to the plot first. A sensor watches one of the curves."); return
+        dlg = self._sensor_dialog(None)
+        if dlg.exec(): sc.sensors.append(dlg.result()); self._sensors_changed()
+
+    def _sensor_dialog(self, s):
+        sc = self.project.scene; res = self.project.result
+        def value(x):
+            if self.project.result is None: raise ValueError("solve first")
+            return sensor(self.project.result, self.project, x)
+        return SensorDialog(self, sc, list(zip(sc.curves, [c[0] for c in self.curves])) if res is not None else [], value, s, self._next("Sensor", sc.sensors))
+
+    def _sensors_changed(self):
+        self._refresh_tree()
+        if self.project.result is not None and getattr(self, "_last", None): self._set_analysis(*self._last)
+
+    def sensor_text(self, s):
+        """(text, alert) of a sensor for the last run."""
+        if self.project.result is None: return f"{s.name}: {s.what}, not solved yet", False
+        try: v, on, lab = sensor(self.project.result, self.project, s)
+        except Exception as ex: return f"{s.name}: no value ({ex})", True
+        lim = {"": "", "above": f", limit {s.low:g}", "below": f", limit {s.high:g}"}.get(s.alert, f", limits {s.low:g} and {s.high:g}")
+        return f"{s.name}: {s.what} {v:.6g}, {lab}" + (f"   ALERT: {s.alert}{lim}" if on else ""), on
+
     def add_event(self):
         sc = self.project.scene; dlg = EventDialog(self, sc, next_name=self._next("Event", sc.events))
         if dlg.exec(): sc.events.append(dlg.result()); self._refresh_tree()
@@ -516,6 +562,9 @@ class MainWindow(W.QMainWindow):
                     if c.joint_a == d[1]: c.joint_a = j.name
                     if c.joint_b == d[1]: c.joint_b = j.name
                 self._event_names("joint", d[1], j.name)
+                kinds = {e[0]: e[1] for x in CATALOG.values() for e in x}
+                for q in sc.curves + [s.curve for s in sc.sensors]:
+                    if q["target"] == d[1] and kinds.get(q["name"]) in ("joint", "jointfric", "stop", "motion", "motor"): q["target"] = j.name
                 sc.joints[k] = j; self._refresh_tree()
         elif d[0] == "coupling":
             k = next(i for i, c in enumerate(sc.couplings) if c.name == d[1])
@@ -531,6 +580,16 @@ class MainWindow(W.QMainWindow):
         elif d[0] == "group":
             k = next(i for i, g in enumerate(sc.groups) if g.name == d[1]); dlg = GroupDialog(self, sc, sc.groups[k])
             if dlg.exec(): sc.groups[k] = dlg.result(); self._refresh_tree()
+        elif d[0] == "csys":
+            k = next(i for i, c in enumerate(sc.csys) if c.name == d[1]); dlg = CsysDialog(self, sc, sc.csys[k], self.request_pick)
+            if dlg.exec():
+                sc.csys[k] = c = dlg.result()
+                for q in sc.curves + [s.curve for s in sc.sensors]:
+                    if q.get("axes") == d[1]: q["axes"] = c.name
+                self._plot_rows(); self.refresh_curves(); self._sensors_changed()
+        elif d[0] == "sensor":
+            k = next(i for i, s in enumerate(sc.sensors) if s.name == d[1]); dlg = self._sensor_dialog(sc.sensors[k])
+            if dlg.exec(): sc.sensors[k] = dlg.result(); self._sensors_changed()
         elif d[0] == "event":
             k = next(i for i, e in enumerate(sc.events) if e.name == d[1]); dlg = EventDialog(self, sc, sc.events[k])
             if dlg.exec(): sc.events[k] = dlg.result(); self._event_names("event", d[1], sc.events[k].name); self._refresh_tree()
@@ -553,6 +612,8 @@ class MainWindow(W.QMainWindow):
             gone += self._event_names("joint", d[1], None)
             if gone: self.statusBar().showMessage("Also removed: " + ", ".join(gone), 10000)
         elif d[0] == "coupling": sc.couplings = [c for c in sc.couplings if c.name != d[1]]
+        elif d[0] == "csys": sc.csys = [c for c in sc.csys if c.name != d[1]]; self._plot_rows(); self.refresh_curves()
+        elif d[0] == "sensor": sc.sensors = [s for s in sc.sensors if s.name != d[1]]; self._sensors_changed(); return
         elif d[0] == "group": sc.groups = [g for g in sc.groups if g.name != d[1]]
         elif d[0] in ("force", "event"):
             setattr(sc, d[0] + "s", [f for f in getattr(sc, d[0] + "s") if f.name != d[1]]); gone = self._event_names(d[0], d[1], None)
@@ -572,6 +633,10 @@ class MainWindow(W.QMainWindow):
             txt += "\nZero reaction force/moment assigned in (redundant): " + ", ".join(f"{n} ({d} of {t} rows)" for n, (d, t) in rep.items())
             txt += "\nWhich joint of a dependent set is blamed follows the order the joints were added. Reactions there are not reliable; remove the redundancy (joints that lock less, such as inline or spherical) or choose bushings under Study."
         if res is not None:
+            alarms = [self.sensor_text(s) for s in self.project.scene.sensors]
+            if alarms: txt += "\nSensors:" + "".join("\n  " + a for a, _ in alarms)
+            if any(on for _, on in alarms): self.statusBar().showMessage("Sensor alert: " + "; ".join(a for a, on in alarms if on))
+            elif self.statusBar().currentMessage().startswith("Sensor alert"): self.statusBar().clearMessage()
             if res.events: txt += "\nEvents:" + "".join(f"\n  t = {e['t']:.4f} s: {e['event']} ({e['action']})" for e in res.events[:100])
             for n in res.notes: txt += "\nNote: " + n
             if res.shared: txt += "\nLoads not determined by rigid body mechanics (one possible split is shown): " + ", ".join(res.shared)
@@ -613,8 +678,7 @@ class MainWindow(W.QMainWindow):
         msg = f"Solved: {len(res.t)} frames, {res.dof} DOF, max constraint error {res.constraint_residual.max():.2e} m"
         if res.warnings: msg += "  |  " + "  ".join(res.warnings)
         self.statusBar().showMessage(msg)
-        self._set_analysis(res.dof, res.redundant, res.redundancy, res)
-        self.clear_curves()
+        self._last = (res.dof, res.redundant, res.redundancy, res); self.refresh_curves(); self._refresh_tree(); self._set_analysis(*self._last)
 
     # ------------------------------------------------------------------ animation
     def set_frame(self, k):
@@ -655,19 +719,41 @@ class MainWindow(W.QMainWindow):
             for n in [a for a in list(self.plotter.actors) if str(a).startswith("rvec_")]: self.plotter.remove_actor(n)
         self._draw_vectors(); self.plotter.render()
 
+    ARROWS = {"reaction force": "#ff4040", "reaction moment": "#ffb340", "contact force": "#ff66cc", "displacement": "#c0c0c0", "velocity": "#40c4ff", "acceleration": "#7dff6b", "angular velocity": "#b48cff"}
+    arrows, arrow_size = ("reaction force",), 25.0
+
+    def choose_arrows(self):
+        dlg = ArrowDialog(self, self.ARROWS, self.arrows, self.arrow_size)
+        if dlg.exec():
+            self.arrows = tuple(n for n, w in dlg.w.items() if w.isChecked()); self.arrow_size = dlg.size.value()
+            if not self.a_vec.isChecked(): self.a_vec.setChecked(True)
+            for n in [a for a in list(self.plotter.actors) if str(a).startswith("rvec_")]: self.plotter.remove_actor(n)
+            self._draw_vectors(); self.plotter.render()
+
+    def arrow_data(self, kind):
+        """{name: (points over time, vectors over time)} in SI units, world axes."""
+        res = self.project.result
+        if kind in ("reaction force", "reaction moment"):
+            V = res.joint_force if kind == "reaction force" else res.joint_moment; return {n: (res.joint_point[:, k], V[:, k]) for k, n in enumerate(res.joint_names)}
+        if kind == "contact force": return {n: (res.contact_point[n], f) for n, f in res.contact_force.items()}
+        out = {}
+        for p in self.project.scene.parts:
+            if p.fixed: continue
+            i = res.body(p.name); r = res.r[:, i]
+            out[p.name] = (np.tile(r[0], (len(r), 1)), r - r[0]) if kind == "displacement" else (r, {"velocity": res.v, "acceleration": res.a, "angular velocity": res.w}[kind][:, i])
+        return out
+
     def _draw_vectors(self):
         res = self.project.result if self.project else None
         if res is None or not self.a_vec.isChecked(): return
-        k = self.frame; F = res.joint_force
-        mx = max(float(np.linalg.norm(F, axis=2).max()), 1e-12)
-        size = float(np.linalg.norm(self.plotter.bounds_size if hasattr(self.plotter, "bounds_size") else [1, 1, 1]))
-        b = self.plotter.bounds; diag = float(np.linalg.norm([b[1] - b[0], b[3] - b[2], b[5] - b[4]]))
-        for jn, jname in enumerate(res.joint_names):
-            P = res.joint_point[k, jn]; f = F[k, jn]; n = np.linalg.norm(f); name = f"rvec_{jname}"
-            if n < 1e-9 * mx: self.plotter.remove_actor(name); continue
-            L = 0.25 * diag * n / mx
-            arrow = pv.Arrow(start=P, direction=f / n, scale=L)
-            self.plotter.add_mesh(arrow, color="#ff4040", name=name, pickable=False)
+        V = np.concatenate([g.verts for g in self.project.geoms]); size = 0.01 * self.arrow_size * float(np.linalg.norm(np.ptp(V, axis=0)))
+        for kind in self.arrows:
+            data = self.arrow_data(kind); mx = max([float(np.linalg.norm(v, axis=1).max()) for _, v in data.values()] + [1e-12])
+            for who, (P, X) in data.items():
+                x = X[self.frame]; n = np.linalg.norm(x); name = f"rvec_{who}" if kind == "reaction force" else f"rvec_{kind}_{who}"
+                if n < 1e-9 * mx or n < 1e-12: self.plotter.remove_actor(name); continue
+                L = n if kind == "displacement" else size * n / mx; r = 0.04 * size / L; tip = min(0.2 * size / L, 0.5)
+                self.plotter.add_mesh(pv.Arrow(start=P[self.frame], direction=x / n, scale=L, shaft_radius=0.4 * r, tip_radius=r, tip_length=tip), color=self.ARROWS[kind], name=name, pickable=False, reset_camera=False)
 
     # ------------------------------------------------------------------ plots
     def add_curve(self):
@@ -682,10 +768,11 @@ class MainWindow(W.QMainWindow):
             if uses_reference(item): kw["ref"] = part(self.ref)
             if item == "Angle from 3 points": kw.update(ref_point=m(self.pt2), corner=(part(self.corner), m(self.pt3)))
             elif kw.get("ref") and item in KINEMATIC: kw["ref_point"] = self.project.scene.part(kw["ref"]).com if self.ref_com.isChecked() else m(self.pt2)
-            t, y, lab = evaluate(res, self.project, cat, item, tgt, self.comp.currentText(), pt, self.pframe.currentText(), **kw)
+            if self.plot_ctl.isRowVisible(self.axes) and self.axes.currentIndex() > 0: kw["axes"] = self.axes.currentText()
+            spec = dict(category=cat, name=item, target=tgt, comp=self.comp.currentText(), point_world=None if self.use_com.isChecked() else pt, frame=self.pframe.currentText(), **kw); t, y, lab = curve(res, self.project, spec)
         except Exception as e:
             self._msg(f"Cannot plot: {e}"); return
-        self.curves.append((lab, t, y)); self._replot()
+        self.project.scene.curves.append(spec); self.curves.append((lab, t, y)); self._replot()
 
     def _pick_plot_point(self, pt=None, combo=None):
         pt, combo = pt or self.pt, combo or self.target
@@ -696,21 +783,37 @@ class MainWindow(W.QMainWindow):
         self.request_pick(done)
 
     def clear_curves(self):
-        self.curves = []; self._replot()
+        if self.project: self.project.scene.curves = []
+        self.curves = []; self.against.setCurrentIndex(0); self._replot()
+
+    def refresh_curves(self):
+        """All curves again for the current results. A curve that no longer exists (its joint is gone, for example) is taken off the plot."""
+        res = self.project.result; self.curves = []; bad = []
+        if res is not None:
+            for c in list(self.project.scene.curves):
+                try: t, y, lab = curve(res, self.project, c); self.curves.append((lab, t, y))
+                except Exception: self.project.scene.curves.remove(c); bad.append(f"{c.get('name')} [{c.get('target')}]")
+        if bad: self.statusBar().showMessage("Removed from the plot: " + ", ".join(bad), 10000)
+        self._replot()
 
     def _replot(self):
         self.ax.clear(); self._style_ax()
-        for lab, t, y in self.curves: self.ax.plot(t, y, label=lab, lw=1.6)
-        ys = np.concatenate([np.asarray(y, float)[np.isfinite(y)] for _, _, y in self.curves]) if self.curves else np.zeros(0)
+        k = self.against.currentIndex(); self.against.clear(); self.against.addItems(["Time (s)", "Frame number"] + [c[0] for c in self.curves]); self.against.setCurrentIndex(k if 0 <= k < self.against.count() else 0); k = self.against.currentIndex()
+        X = lambda t: t if k == 0 else np.arange(len(t)) if k == 1 else np.asarray(self.curves[k - 2][2], float); self.ax.set_xlabel(self.against.currentText()); self._x = X(self.curves[0][1]) if self.curves else None; self._dots = []
+        for n, (lab, t, y) in enumerate(self.curves):
+            if n == k - 2: continue                                 # the curve on the horizontal axis
+            l, = self.ax.plot(X(t), y, label=lab, lw=1.6); self._dots.append((self.ax.plot([], [], "o", ms=6, color=l.get_color())[0], np.asarray(y, float)))
+        ys = np.concatenate([y[np.isfinite(y)] for _, y in self._dots]) if self._dots else np.zeros(0)
         if len(ys) and np.ptp(ys) < 1e-9 * np.abs(ys).max(): m = ys.mean(); self.ax.set_ylim(m - 0.1 * abs(m), m + 0.1 * abs(m))        # constant: do not magnify round-off
-        if self.curves:
+        if self._dots:
             lg = self.ax.legend(fontsize=8, facecolor="#2b2d31", edgecolor="#555"); [x.set_color("#ddd") for x in lg.get_texts()]
         self._cursor = self.ax.axvline(0, color="#ffd400", lw=1) if self.curves else None
-        self.fig.tight_layout(); self.canvas.draw_idle()
+        self._move_cursor(); self.fig.tight_layout(); self.canvas.draw_idle()
 
     def _move_cursor(self):
         if getattr(self, "_cursor", None) is not None and self.project.result is not None:
-            tt = float(self.project.result.t[self.frame]); self._cursor.set_xdata([tt, tt]); self.canvas.draw_idle()
+            tt = float(self._x[self.frame]); self._cursor.set_xdata([tt, tt]); self.canvas.draw_idle()
+            for d, y in self._dots: d.set_data([tt], [y[self.frame]])
 
     def trace_path(self):
         res = self.project.result if self.project else None

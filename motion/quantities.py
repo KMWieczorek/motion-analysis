@@ -5,7 +5,7 @@ import numpy as np
 
 from .core import quat_to_mat
 from .engine import RunResult
-from .scene import LINEAR
+from .scene import GROUND, LINEAR
 
 COMPONENTS = ("X", "Y", "Z", "Magnitude")
 ALL = "(all parts)"
@@ -113,10 +113,41 @@ def _comp(arr, comp):
     return arr[:, "XYZ".index(comp)]
 
 
+SENSOR_VALUES = ("largest", "smallest", "average", "root mean square", "last value", "value at a time")
+ALERTS = ("above", "below", "between", "not between")
+
+
+def curve(res, project, c):
+    """(t, y, label) of a stored curve: dict(category, name, target, comp and the optional arguments of evaluate)."""
+    c = dict(c); return evaluate(res, project, c.pop("category"), c.pop("name"), c.pop("target"), c.pop("comp", "Magnitude"), **c)
+
+
+def sensor(res, project, s):
+    """(value, alert, label). The average and the root mean square are over time (trapezoid rule). A curve without a value somewhere raises ValueError."""
+    t, y, lab = curve(res, project, s.curve); y = np.asarray(y, float); T = t[-1] - t[0]
+    if not np.isfinite(y).all(): raise ValueError(f"{lab} has no value at t = {t[~np.isfinite(y)][0]:.4g} s")
+    mean = lambda q: float((np.diff(t) * (q[1:] + q[:-1]) / 2).sum() / T) if T > 0 else float(q[0])
+    if s.what == "value at a time":
+        if not t[0] - 1e-12 <= s.at <= t[-1] + 1e-12: raise ValueError(f"the run ends at t = {t[-1]:.4g} s, before the time of the sensor")
+        v = float(np.interp(s.at, t, y))
+    else: v = {"largest": lambda: float(y.max()), "smallest": lambda: float(y.min()), "average": lambda: mean(y), "root mean square": lambda: mean(y * y) ** 0.5, "last value": lambda: float(y[-1])}[s.what]()
+    inside = s.low <= v <= s.high
+    return v, {"": False, "above": v > s.low, "below": v < s.high, "between": inside, "not between": not inside}[s.alert], lab
+
+
+def in_axes(res, project, axes, y, ref=None):
+    """World vectors y(t) (or, with ref, vectors in the axes of that part) in the axes of a coordinate system. Also its origin over time."""
+    c = next((c for c in project.scene.csys if c.name == axes), None)
+    if c is None: raise ValueError(f"there is no coordinate system '{axes}'")
+    E = c.axes(); n = len(res.t); own = c.part != GROUND; B = _mats(res, res.body(c.part)) @ E if own else np.tile(E, (n, 1, 1))
+    if ref: y = np.einsum("tij,tj->ti", _mats(res, res.body(ref)), y)
+    return np.einsum("tji,tj->ti", B, y), (res.point_kinematics(c.part, c.origin)[0] if own else np.tile(np.array(c.origin, float), (n, 1)))
+
+
 def evaluate(res: RunResult, project, category: str, name: str, target: str, comp: str = "Magnitude",
-             point_world=None, frame: str = "world", ref=None, ref_point=None, corner=None):
+             point_world=None, frame: str = "world", ref=None, ref_point=None, corner=None, axes=None):
     """Returns (t, y, label). project supplies masses and inertias (project.scene.part). ref: part the motion is seen from, ref_point: its
-    point (world, start pose). corner = (part or None for ground, point): corner of the angle from 3 points."""
+    point (world, start pose). axes: name of an own coordinate system for the components (a position then counts from its origin). corner = (part or None for ground, point): corner of the angle from 3 points."""
     entry = next(e for e in CATALOG[category] if e[0] == name)
     scale, unit = entry[3], entry[2]
     t = res.t
@@ -148,22 +179,29 @@ def evaluate(res: RunResult, project, category: str, name: str, target: str, com
         elif name == "Angular momentum (about COM)":
             I0 = np.array(p.inertia)
             y = np.array([quat_to_mat(q) @ I0 @ quat_to_mat(q).T @ w for q, w in zip(res.q[:, i], res.w[:, i])])
-        return t, _comp(y, comp) * scale, f"{lab} [{target}]{rel if name in KINEMATIC else ''} ({unit})"
+        if axes:
+            o = in_axes(res, project, axes, y)[1]
+            y = in_axes(res, project, axes, y - o if name == "Position of point" and ref is None else y, ref if name in KINEMATIC else None)[0]; rel += f" in {axes}"
+        return t, _comp(y, comp) * scale, f"{lab} [{target}]{rel if name in KINEMATIC or axes else ''} ({unit})"
     if entry[1] == "joint":
         k = res.joint_names.index(target)
         if name == "Reaction force": y = res.joint_force[:, k] if frame == "world" else res.joint_force_local[:, k]
         else: y = res.joint_moment[:, k] if frame == "world" else res.joint_moment_local[:, k]
-        return t, _comp(y, comp), f"{lab} [{target}] ({unit})"
+        if axes: y = in_axes(res, project, axes, res.joint_force[:, k] if name == "Reaction force" else res.joint_moment[:, k])[0]
+        return t, _comp(y, comp), f"{lab} [{target}]{f' in {axes}' if axes else ''} ({unit})"
     if entry[1] == "stop":
         s = res.stop_effort.get(target, {}); k = "slide" if "slide" in s and (comp == "Travel" or "turn" not in s) else "turn"
         return t, s[k], f"{lab} [{target}] ({'N' if k == 'slide' else 'N·m'})"
     if entry[1] == "jointfric":
-        return t, _comp((res.friction_force if name.endswith("force") else res.friction_moment)[target], comp), f"{lab} [{target}] ({unit})"
+        y = (res.friction_force if name.endswith("force") else res.friction_moment)[target]
+        if axes: y = in_axes(res, project, axes, y)[0]
+        return t, _comp(y, comp), f"{lab} [{target}]{f' in {axes}' if axes else ''} ({unit})"
     if entry[1] == "contact":                               # target 'A | B': force on A from B
         a, b = target.split(" | ")
         src = res.friction_force if name == "Contact friction force" else res.contact_force
         y = src[target] if target in src else -src[f"{b} | {a}"]
-        return t, _comp(y, comp), f"{lab} on {a} from {b} (N)"
+        if axes: y = in_axes(res, project, axes, y)[0]
+        return t, _comp(y, comp), f"{lab} on {a} from {b}{f' in {axes}' if axes else ''} (N)"
     if entry[1] == "motion":
         lin = project.scene.joint(target).kind in LINEAR
         return t, res.joint_motion[target] * (1e3 if lin else 180 / np.pi), f"Joint {'travel' if lin else 'angle'} [{target}] ({'mm' if lin else 'deg'})"
