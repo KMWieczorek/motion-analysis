@@ -3,8 +3,8 @@
 Source: SOLIDWORKS 2022 Help, "Motion Studies" chapter, starting at
 `https://help.solidworks.com/2022/english/SolidWorks/motionstudies/c_Motion_Analysis.htm?id=27.0.0`.
 Base URL below: `B = https://help.solidworks.com/2022/english/SolidWorks/motionstudies/`.
-The help pages are rendered by JavaScript; 183 pages were read through a browser and the
-raw text is kept locally in `docs/src/` (not committed, SolidWorks content).
+The help pages are rendered by JavaScript; 183 pages were read through a browser. The
+page text was not saved, so check details against the help site.
 
 Legend for the **Scope** column:
 - **R** = rigid body dynamics, in scope for this program.

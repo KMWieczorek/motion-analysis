@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from .scene import Scene, PartDef
+from .scene import Scene, PartDef, GROUND
 from .step_import import import_step, PartGeom
 
 
@@ -21,6 +21,7 @@ class Project:
         for g in geoms:                      # unique names
             n = g.name; seen[n] = seen.get(n, 0) + 1
             if seen[n] > 1: n = f"{n}_{seen[n]}"
+            if n == GROUND: n = "ground_part"   # 'ground' is the program's own fixed reference
             names.append(n)
         sc = Scene(step_path=path)
         for n, g in zip(names, geoms):
@@ -36,6 +37,16 @@ class Project:
             p.mass = p.density * g.volume
             p.com = g.com.tolist()
             p.inertia = (g.inertia_unit_density * p.density).tolist()
+
+    def prepare_collision(self):
+        """Fill scene.collision for every part used in a contact."""
+        sc = self.scene; need = set()
+        for f in sc.forces:
+            if f.kind == "contact":
+                for key in ("parts", "group_a", "group_b"): need.update(f.params.get(key) or [])
+        for n in need - set(sc.collision):
+            g = self.geom(n); v, t = g.collision_mesh()
+            sc.collision[n] = {"v": v - g.com, "f": t}
 
     def geom(self, name): return next(g for g in self.geoms if g.name == name)
 

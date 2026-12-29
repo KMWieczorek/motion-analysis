@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass, field, asdict
+from dataclasses import dataclass, field, asdict, replace
 
 import numpy as np
 
@@ -56,11 +56,12 @@ class JointDef:
 @dataclass
 class ForceDef:
     name: str
-    kind: str                           # 'gravity', 'spring', 'applied'
+    kind: str                           # 'gravity', 'spring', 'applied', 'contact'
     params: dict = field(default_factory=dict)
     # gravity: g=[gx,gy,gz]
     # spring: a, point_a, b, point_b (world at t0), k, c, free_length (None -> initial length), k_exp, c_exp
     # applied: part, point, direction, magnitude (function dict), torque(bool), frame
+    # contact: parts (list of names) or group_a / group_b, k, exp, cmax, dmax, mu_s, mu_d, v_s, v_d
 
 
 @dataclass
@@ -71,6 +72,7 @@ class Scene:
     forces: list[ForceDef] = field(default_factory=list)
     t_end: float = 2.0
     dt: float = 0.01
+    collision: dict = field(default_factory=dict)   # part name -> {'v','f'} closed mesh, world axes at t0, origin at COM. Rebuilt from CAD, not saved.
 
     def part(self, name): return next(p for p in self.parts if p.name == name)
 
@@ -78,7 +80,9 @@ class Scene:
         def enc(o):
             if isinstance(o, np.ndarray): return o.tolist()
             raise TypeError(type(o))
-        return json.dumps(asdict(self), default=enc, indent=1)
+        d = asdict(replace(self, collision={}))
+        del d["collision"]
+        return json.dumps(d, default=enc, indent=1)
 
     @staticmethod
     def from_json(text):

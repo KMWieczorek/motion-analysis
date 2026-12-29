@@ -203,6 +203,51 @@ class ForceDialog(W.QDialog):
                         direction=d.tolist(), magnitude=self.mag.value(), torque=self.torque.isChecked(), frame=self.frame.currentText()))
 
 
+class ContactDialog(W.QDialog):
+    """Solid-body contact between all ticked parts."""
+    def __init__(self, parent, part_names, force: ForceDef | None = None, next_name="Contact1"):
+        super().__init__(parent); self.setWindowTitle("Contact"); self.setObjectName("ContactDialog")
+        f = W.QFormLayout(self)
+        self.name = W.QLineEdit(force.name if force else next_name)
+        box = W.QWidget(); bl = W.QVBoxLayout(box); bl.setContentsMargins(4, 4, 4, 4)
+        self.checks = {}; self.err = W.QLabel()
+        for n in part_names:
+            c = W.QCheckBox(n); c.setObjectName(f"contact_part_{n}"); c.toggled.connect(lambda _: self.err.clear()); bl.addWidget(c); self.checks[n] = c
+        sa = W.QScrollArea(); sa.setWidget(box); sa.setWidgetResizable(True); sa.setMinimumHeight(110)
+        self.k = _spin(1e-6, 1e12, 3000.0, 3); self.e = _spin(1.0, 5.0, 1.5, 2)
+        self.c = _spin(0, 1e9, 0.5, 4, " N·s/mm"); self.dmax = _spin(1e-5, 1e3, 0.01, 5, " mm")
+        self.fric = W.QCheckBox("Friction"); self.fric.setChecked(True); self.fric.setObjectName("contact_friction")
+        self.mus = _spin(0, 10, 0.3, 3); self.mud = _spin(0, 10, 0.25, 3)
+        self.vs = _spin(1e-4, 1e6, 1.0, 4, " mm/s"); self.vd = _spin(2e-4, 1e6, 10.0, 4, " mm/s")
+        for w, o in ((self.k, "k"), (self.e, "e"), (self.c, "c"), (self.mus, "mus"), (self.mud, "mud")): w.setObjectName(f"contact_{o}")
+        for lab, w in (("Name", self.name), ("Parts that can touch", sa), ("Stiffness k (N/mm^e)", self.k), ("Exponent e", self.e),
+                       ("Max damping", self.c), ("Penetration at max damping", self.dmax), ("", self.fric), ("Static coefficient", self.mus),
+                       ("at slip speed", self.vs), ("Dynamic coefficient", self.mud), ("from slip speed", self.vd)): f.addRow(lab, w)
+        for w in (self.mus, self.mud, self.vs, self.vd): self.fric.toggled.connect(w.setEnabled)
+        note = W.QLabel("Impact force depends strongly on stiffness and damping. The defaults are starting values, not material data."); note.setWordWrap(True); f.addRow(note)
+        self.err.setObjectName("contact_error"); self.err.setStyleSheet("color:#ff8080"); f.addRow(self.err)
+        bb = W.QDialogButtonBox(W.QDialogButtonBox.Ok | W.QDialogButtonBox.Cancel); bb.accepted.connect(self._ok); bb.rejected.connect(self.reject); f.addRow(bb)
+        if force:
+            p = force.params; e = p["exp"]
+            for n in p["parts"]:
+                if n in self.checks: self.checks[n].setChecked(True)
+            self.k.setValue(p["k"] / 1e3 ** e); self.e.setValue(e); self.c.setValue(p["cmax"] * 1e-3); self.dmax.setValue(p["dmax"] * 1e3)
+            self.fric.setChecked(p["mu_s"] > 0 or p["mu_d"] > 0)
+            self.mus.setValue(p["mu_s"]); self.mud.setValue(p["mu_d"]); self.vs.setValue(p["v_s"] * 1e3); self.vd.setValue(p["v_d"] * 1e3)
+
+    def _ok(self):
+        if sum(c.isChecked() for c in self.checks.values()) < 2: self.err.setText("Tick at least two parts."); return
+        if self.vd.value() <= self.vs.value(): self.err.setText("The dynamic slip speed must be above the static one."); return
+        self.accept()
+
+    def result(self) -> ForceDef:
+        e = self.e.value(); fr = self.fric.isChecked()
+        return ForceDef(self.name.text() or "Contact", "contact", dict(
+            parts=[n for n, c in self.checks.items() if c.isChecked()], k=self.k.value() * 1e3 ** e, exp=e, cmax=self.c.value() * 1e3,
+            dmax=self.dmax.value() * 1e-3, mu_s=self.mus.value() if fr else 0.0, mu_d=self.mud.value() if fr else 0.0,
+            v_s=self.vs.value() * 1e-3, v_d=self.vd.value() * 1e-3))
+
+
 class GravityDialog(W.QDialog):
     def __init__(self, parent, force: ForceDef | None = None):
         super().__init__(parent); self.setWindowTitle("Gravity"); self.setObjectName("GravityDialog")

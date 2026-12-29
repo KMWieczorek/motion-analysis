@@ -36,6 +36,12 @@ class PartGeom:
     com: np.ndarray                # m
     inertia_unit_density: np.ndarray   # (3,3) kg m^2 for density 1 kg/m^3, global axes, about com
     color: tuple | None = None
+    shape: object = None           # OpenCascade shape at the assembly pose (mm)
+
+    def collision_mesh(self, tol_mm=0.02, angle=0.1):
+        """Finer closed mesh for contact: (vertices in m, triangles)."""
+        v, t = self.shape.tessellate(tol_mm, angle)
+        return np.array([(p.x, p.y, p.z) for p in v]) * MM, np.array(t, int)
 
 
 def _face_info(face) -> FaceInfo:
@@ -108,5 +114,5 @@ def import_step(path: str, tol_mm: float = 0.2) -> list[PartGeom]:
             except Exception:
                 c = None
         parts.append(PartGeom(name or f"Part {len(parts)+1}", np.array(verts) * MM, np.array(tris, int),
-                              np.array(tf, int), faces, vol, com, I, c))
+                              np.array(tf, int), faces, vol, com, I, c, shape))
     return parts

@@ -39,6 +39,7 @@ class RunResult:
     warnings: list[str] = field(default_factory=list)
     gravity: tuple = (0.0, 0.0, 0.0)
     redundancy: dict = field(default_factory=dict)    # joint name -> (rows dropped, rows) : reaction set to zero
+    contact_force: dict = field(default_factory=dict)  # 'A | B' -> (T,3) force on A from the contact pair, world axes
     motor_power: dict = field(default_factory=dict)   # joint name -> (T,) W, effort x relative rate
 
     def body(self, name): return self.body_names.index(name)
@@ -67,8 +68,7 @@ class Engine(ABC):
 
 
 class NativeEngine(Engine):
-    name = "native (Lagrange multiplier DAE, DOP853)"
-
+    name = "native (Lagrange multiplier DAE)"
 
     def build_model(self, scene: Scene) -> Model:
         M = Model()
@@ -76,7 +76,7 @@ class NativeEngine(Engine):
             M.add_body(p.name, p.mass, np.array(p.inertia), r=p.com, v=p.initial_velocity,
                        w=p.initial_angular_velocity, fixed=p.fixed)
         def body(n): return M.ground if n == GROUND else M.body(n)
-        self.joint_map = {}
+        self.joint_map = {}; self.contacts = []; cache = {}
         for j in scene.joints:
             a, b = body(j.a), body(j.b)
             mo = j.motor.function() if j.motor else None
@@ -106,6 +106,30 @@ class NativeEngine(Engine):
                 b = body(p["part"])
                 fn = Constant(p.get("magnitude", 0.0))
                 M.add_force(AppliedForce(b.index, p["direction"], fn, b.local_point(p["point"]), p.get("frame", "world"), p.get("torque", False)))
+            elif f.kind == "contact":
+                from .contact import ContactForce, CollisionShape
+                names = p.get("parts")
+                ga, gb = p.get("group_a"), p.get("group_b")
+                if ga is None: ga = gb = names
+                pairs, seen = [], set()
+                for a in ga:
+                    for b in gb:
+                        if a == b: continue
+                        key = frozenset((a, b))
+                        if key in seen: continue
+                        seen.add(key); ba, bb = body(a), body(b)
+                        if ba.fixed and bb.fixed: continue
+                        pairs.append((ba.index, bb.index))
+                if not pairs: raise ValueError(f"contact '{f.name}' has no pair with a moving part")
+                shapes = {}
+                for i in {x for pr in pairs for x in pr}:
+                    n = M.bodies[i].name
+                    if n not in scene.collision: raise ValueError(f"no collision geometry for part '{n}'")
+                    if n not in cache: cache[n] = CollisionShape(scene.collision[n]["v"], scene.collision[n]["f"], n)
+                    shapes[i] = cache[n]
+                cf = ContactForce(shapes, pairs, k=p.get("k", 1e6), exp=p.get("exp", 1.5), cmax=p.get("cmax", 50.0), dmax=p.get("dmax", 1e-4),
+                                  mu_s=p.get("mu_s", 0.3), mu_d=p.get("mu_d", 0.25), v_s=p.get("v_s", 1e-4), v_d=p.get("v_d", 1e-2))
+                M.add_force(cf); self.contacts.append(cf)
             else:
                 raise ValueError(f.kind)
         return M
@@ -114,7 +138,14 @@ class NativeEngine(Engine):
         M = self.build_model(scene)
         dof, red = M.dof()
         rep = M.redundancy_report()
-        res = M.simulate(t_end, dt, callback=progress)
+        snaps = []
+        def cb(t, te):
+            snaps.append([c.snapshot() for c in self.contacts])
+            return progress(t, te) if progress else False
+        if self.contacts:                       # stiff: implicit integrator, steps short enough not to miss a contact
+            res = M.simulate_stiff(t_end, dt, callback=cb, step_limit=lambda S, a, al: min(c.max_step(S, a, al) for c in self.contacts))
+        else:
+            res = M.simulate(t_end, dt, callback=cb)
         T, N = len(res.frames), len(M.bodies)
         r = np.array([f.S.r for f in res.frames]); q = np.array([f.S.q for f in res.frames])
         v = np.array([f.S.v for f in res.frames]); w = np.array([f.S.w for f in res.frames])
@@ -144,6 +175,11 @@ class NativeEngine(Engine):
                         res.kinetic_energy(), res.potential_energy(self.gravity), res.constraint_residual(),
                         dof, red, res.initial_residual, r[0].copy() if T else None, self.name, [], self.gravity)
         out.motor_power = pw; out.redundancy = rep
+        for ci, cf in enumerate(self.contacts):
+            for pair in cf.pairs:
+                key = f"{M.bodies[pair[0]].name} | {M.bodies[pair[1]].name}"
+                fc = np.array([sn[ci][pair] for sn in snaps])
+                out.contact_force[key] = out.contact_force.get(key, 0.0) + fc
         if res.cancelled: out.warnings.append("Calculation cancelled; results end early.")
         if res.initial_residual > 1e-4:
             out.warnings.append(f"Joints did not match the CAD pose (max initial error {res.initial_residual*1e3:.3g} mm); parts were moved to satisfy them.")

@@ -51,3 +51,19 @@ def test_end_to_end_slider_crank_from_step():
     sc2 = Scene.from_json(pr.scene.to_json())
     res2 = NativeEngine().run(sc2, 0.1, 0.01)
     assert np.allclose(res2.r, res.r[::5][:len(res2.t)], atol=1e-8)
+
+
+def test_part_called_ground_is_renamed_and_contact_study_round_trips(tmp_path):
+    import cadquery as cq
+    a = cq.Assembly(name="a")
+    a.add(cq.Workplane("XY").box(100, 100, 10), name="ground")
+    a.add(cq.Workplane("XY").box(10, 10, 10).translate((0, 0, 9.99)), name="block")
+    f = str(tmp_path / "a.step"); a.export(f)
+    pr = Project.from_step(f)
+    assert [p.name for p in pr.scene.parts] == ["ground_part", "block"] and pr.scene.part("ground_part").fixed
+    pr.scene.forces = [ForceDef("g", "gravity", {"g": [0, 0, -9.80665]}),
+                       ForceDef("c", "contact", dict(parts=["ground_part", "block"], k=1e8, exp=1.5, cmax=500.0, dmax=1e-5, mu_s=0.3, mu_d=0.25, v_s=1e-3, v_d=1e-2))]
+    pr.save(str(tmp_path / "a.motion")); pr2 = Project.load(str(tmp_path / "a.motion")); pr2.prepare_collision()
+    res = NativeEngine().run(pr2.scene, 0.3, 0.01)
+    W = pr2.scene.part("block").mass * 9.80665
+    assert np.allclose(res.contact_force["ground_part | block"][-1], [0, 0, -W], atol=1e-3 * W)     # resting: weight pushes the floor down

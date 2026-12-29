@@ -20,6 +20,7 @@ CATALOG = {
         ("Reaction force", "joint", "N", 1.0),
         ("Reaction moment", "joint", "N·m", 1.0),
         ("Motor force / torque", "motor", "N or N·m", 1.0),
+        ("Contact force", "contact", "N", 1.0),
     ],
     "Momentum / Energy / Power": [
         ("Translational momentum", "part", "kg·m/s", 1.0),
@@ -66,6 +67,10 @@ def evaluate(res: RunResult, project, category: str, name: str, target: str, com
         if name == "Reaction force": y = res.joint_force[:, k] if frame == "world" else res.joint_force_local[:, k]
         else: y = res.joint_moment[:, k] if frame == "world" else res.joint_moment_local[:, k]
         return t, _comp(y, comp), f"{lab} [{target}] ({unit})"
+    if entry[1] == "contact":                               # target 'A | B': force on A from B
+        a, b = target.split(" | ")
+        y = res.contact_force[target] if target in res.contact_force else -res.contact_force[f"{b} | {a}"]
+        return t, _comp(y, comp), f"{lab} on {a} from {b} (N)"
     if entry[1] == "motor":
         y = res.motor_effort[target]
         if name == "Motor power":

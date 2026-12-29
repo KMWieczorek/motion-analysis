@@ -15,9 +15,13 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 import numpy as np
-from scipy.integrate import solve_ivp
+from scipy.integrate import solve_ivp, BDF
 
 from .functions import Function, as_function, Constant
+
+
+def cross(a, b):                             # np.cross is about 10 times slower for single vectors
+    return np.array([a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]])
 
 
 # ---------------------------------------------------------------- math helpers
@@ -72,8 +76,8 @@ def perpendicular_pair(h):
     """Two unit vectors f, g with f x g = h (h unit)."""
     h = np.asarray(h, float) / np.linalg.norm(h)
     a = np.array([1.0, 0, 0]) if abs(h[0]) < 0.9 else np.array([0, 1.0, 0])
-    f = np.cross(a, h); f /= np.linalg.norm(f)
-    g = np.cross(h, f)
+    f = cross(a, h); f /= np.linalg.norm(f)
+    g = cross(h, f)
     return f, g
 
 
@@ -135,7 +139,7 @@ class Spherical(Constraint):
     def acc_rhs(self, S, t):
         a, b = S.A[self.i] @ self.si, S.A[self.j] @ self.sj
         wi, wj = S.w[self.i], S.w[self.j]
-        return -(np.cross(wi, np.cross(wi, a)) - np.cross(wj, np.cross(wj, b)))
+        return -(cross(wi, cross(wi, a)) - cross(wj, cross(wj, b)))
 
 
 class Dot1(Constraint):
@@ -150,14 +154,14 @@ class Dot1(Constraint):
 
     def blocks(self, S, t):
         a, b = S.A[self.i] @ self.a, S.A[self.j] @ self.b
-        return [(self.i, np.hstack([np.zeros(3), np.cross(a, b)])[None, :]),
-                (self.j, np.hstack([np.zeros(3), np.cross(b, a)])[None, :])]
+        return [(self.i, np.hstack([np.zeros(3), cross(a, b)])[None, :]),
+                (self.j, np.hstack([np.zeros(3), cross(b, a)])[None, :])]
 
     def acc_rhs(self, S, t):
         a, b = S.A[self.i] @ self.a, S.A[self.j] @ self.b
         wi, wj = S.w[self.i], S.w[self.j]
-        g = (np.cross(wi, np.cross(wi, a)) @ b + 2 * np.cross(wi, a) @ np.cross(wj, b)
-             + a @ np.cross(wj, np.cross(wj, b)))
+        g = (cross(wi, cross(wi, a)) @ b + 2 * cross(wi, a) @ cross(wj, b)
+             + a @ cross(wj, cross(wj, b)))
         return np.array([-g])
 
 
@@ -181,17 +185,17 @@ class Dot2(Constraint):
 
     def blocks(self, S, t):
         a, si, sj, d = self._geom(S)
-        return [(self.i, np.hstack([-a, np.cross(a, d + si)])[None, :]),
-                (self.j, np.hstack([a, np.cross(sj, a)])[None, :])]
+        return [(self.i, np.hstack([-a, cross(a, d + si)])[None, :]),
+                (self.j, np.hstack([a, cross(sj, a)])[None, :])]
 
     def vel_rhs(self, S, t): return np.array([self.f.d1(t)])
 
     def acc_rhs(self, S, t):
         a, si, sj, d = self._geom(S)
         wi, wj, vi, vj = S.w[self.i], S.w[self.j], S.v[self.i], S.v[self.j]
-        dv = vj + np.cross(wj, sj) - vi - np.cross(wi, si)
-        g = (np.cross(wi, np.cross(wi, a)) @ d + 2 * np.cross(wi, a) @ dv
-             + a @ (np.cross(wj, np.cross(wj, sj)) - np.cross(wi, np.cross(wi, si))))
+        dv = vj + cross(wj, sj) - vi - cross(wi, si)
+        g = (cross(wi, cross(wi, a)) @ d + 2 * cross(wi, a) @ dv
+             + a @ (cross(wj, cross(wj, sj)) - cross(wi, cross(wi, si))))
         return np.array([self.f.d2(t) - g])
 
 
@@ -215,8 +219,8 @@ class RevoluteDriver(Constraint):
     def blocks(self, S, t):
         w, u = self._w_u(S, t)
         b = S.A[self.j] @ self.fj
-        return [(self.i, np.hstack([np.zeros(3), np.cross(w, b)])[None, :]),
-                (self.j, np.hstack([np.zeros(3), np.cross(b, w)])[None, :])]
+        return [(self.i, np.hstack([np.zeros(3), cross(w, b)])[None, :]),
+                (self.j, np.hstack([np.zeros(3), cross(b, w)])[None, :])]
 
     def vel_rhs(self, S, t):
         w, u = self._w_u(S, t)
@@ -227,9 +231,9 @@ class RevoluteDriver(Constraint):
         b = S.A[self.j] @ self.fj
         wi, wj = S.w[self.i], S.w[self.j]
         p1, p2 = self.p.d1(t), self.p.d2(t)
-        wdot = np.cross(wi, w) - p1 * u
-        wdd = np.cross(wi, np.cross(wi, w)) - 2 * p1 * np.cross(wi, u) - p2 * u - p1 ** 2 * w
-        g = np.cross(wj, np.cross(wj, b)) @ w + 2 * np.cross(wj, b) @ wdot + b @ wdd
+        wdot = cross(wi, w) - p1 * u
+        wdd = cross(wi, cross(wi, w)) - 2 * p1 * cross(wi, u) - p2 * u - p1 ** 2 * w
+        g = cross(wj, cross(wj, b)) @ w + 2 * cross(wj, b) @ wdot + b @ wdd
         return np.array([-g])
 
 
@@ -277,15 +281,15 @@ class SpringDamper(Force):
         d = pj - pi
         L = np.linalg.norm(d)
         n = d / L if L > 1e-12 else np.array([1.0, 0, 0])
-        vi = S.v[self.i] + np.cross(S.w[self.i], a)
-        vj = S.v[self.j] + np.cross(S.w[self.j], b)
+        vi = S.v[self.i] + cross(S.w[self.i], a)
+        vj = S.v[self.j] + cross(S.w[self.j], b)
         Ld = (vj - vi) @ n
         x = L - self.L0
         fs = self.k * np.sign(x) * abs(x) ** self.ke
         fd = self.c * np.sign(Ld) * abs(Ld) ** self.ce
         f = -(fs + fd) * n                       # force on j
-        F[self.j] += f; T[self.j] += np.cross(b, f)
-        F[self.i] -= f; T[self.i] -= np.cross(a, f)
+        F[self.j] += f; T[self.j] += cross(b, f)
+        F[self.i] -= f; T[self.i] -= cross(a, f)
 
 
 class TorsionalSpringDamper(Force):
@@ -299,7 +303,7 @@ class TorsionalSpringDamper(Force):
         Fi, Gi = S.A[self.i] @ self.f, S.A[self.i] @ self.g
         fj = S.A[self.j] @ self.fj
         th = np.arctan2(fj @ Gi, fj @ Fi)
-        h = np.cross(Fi, Gi)
+        h = cross(Fi, Gi)
         thd = (S.w[self.j] - S.w[self.i]) @ h
         tq = -(self.k * (th - self.th0) + self.c * thd) * h      # torque on j
         T[self.j] += tq; T[self.i] -= tq
@@ -319,7 +323,7 @@ class AppliedForce(Force):
         if self.torque:
             T[self.b] += val
         else:
-            F[self.b] += val; T[self.b] += np.cross(S.A[self.b] @ self.s, val)
+            F[self.b] += val; T[self.b] += cross(S.A[self.b] @ self.s, val)
 
 
 # ---------------------------------------------------------------- model
@@ -483,13 +487,19 @@ class Model:
         return out
 
     # -- dynamics
-    def dynamics(self, S, t):
+    def dynamics(self, S, t, stab=0.0):
+        """stab (1/s) > 0 adds Baumgarte terms that pull the state back onto the constraints."""
         N = len(self.bodies)
         F = np.zeros((N, 3)); T = np.zeros((N, 3))
         for f in self.forces:
             f.apply(S, t, F, T, self)
-        phi, G, vel, acc = self._assemble(S, t, need_vel=False)
+        phi, G, vel, acc = self._assemble(S, t, need_vel=stab > 0)
         nd = self.nd
+        if stab > 0 and self.m:
+            u = np.zeros(nd)
+            for bi in self.dyn_idx:
+                c = self.col[bi]; u[c:c + 3] = S.v[bi]; u[c + 3:c + 6] = S.w[bi]
+            acc = acc - 2 * stab * (G @ u - vel) - stab ** 2 * phi
         Mmat = np.zeros((nd, nd)); rhs = np.zeros(nd)
         for bi in self.dyn_idx:
             b = self.bodies[bi]; c = self.col[bi]
@@ -497,7 +507,7 @@ class Model:
             Mmat[c:c + 3, c:c + 3] = b.mass * np.eye(3)
             Mmat[c + 3:c + 6, c + 3:c + 6] = Iw
             rhs[c:c + 3] = F[bi]
-            rhs[c + 3:c + 6] = T[bi] - np.cross(S.w[bi], Iw @ S.w[bi])
+            rhs[c + 3:c + 6] = T[bi] - cross(S.w[bi], Iw @ S.w[bi])
         keep = self._independent_rows(G)
         k = len(keep)
         K = np.zeros((nd + k, nd + k)); K[:nd, :nd] = Mmat
@@ -510,9 +520,10 @@ class Model:
             c = self.col[bi]; a[bi] = sol[c:c + 3]; al[bi] = sol[c + 3:c + 6]
         return a, al, lam, G
 
-    def rhs(self, t, y):
+    def rhs(self, t, y, stab=0.0):
         S = self.unpack(y)
-        a, al, _, _ = self.dynamics(S, t)
+        a, al, _, _ = self.dynamics(S, t, stab)
+        self._last_acc = (a, al)
         n = len(self.dyn_idx)
         out = np.zeros_like(y)
         for k, bi in enumerate(self.dyn_idx):
@@ -591,6 +602,38 @@ class Model:
             if callback is not None and callback(t, t_end):
                 res.cancelled = True
                 break
+        return res
+
+    def simulate_stiff(self, t_end, dt=0.01, rtol=1e-5, atol=1e-7, step_limit=None, drift_tol=1e-6, stab=50.0, callback=None):
+        """For contact and friction: one continuous implicit (BDF) run instead of a restart at every output frame.
+        Baumgarte terms (rate stab, 1/s) hold the constraints during the run, with a restart if the drift exceeds drift_tol.
+        Output frames are projected exactly onto the constraints and their reactions are computed without those terms. step_limit(S, a, alpha) -> longest step."""
+        self._layout()
+        y = self.pack()
+        res = Result(self, [])
+        res.initial_residual = float(np.max(np.abs(self._assemble(self.unpack(y), 0.0, False, False)[0]), initial=0.0))
+        y = self.project(y, 0.0)
+        ts = np.arange(0.0, t_end + 0.5 * dt, dt)
+        def frame(t, y):
+            S = self.unpack(y); a, al, lam, _ = self.dynamics(S, t)
+            res.frames.append(Frame(t, S, a, al, lam))
+            res.cancelled = bool(callback is not None and callback(t, t_end))
+            return res.cancelled
+        if frame(ts[0], y) or len(ts) == 1: return res
+        def start(t, y, h):
+            return BDF(lambda tt, yy: self.rhs(tt, yy, stab), t, y, ts[-1], rtol=rtol, atol=atol, first_step=min(h, ts[-1] - t) if h else None)
+        k = 1; s = start(0.0, y, min(dt, 1e-4))
+        while s.status == "running":
+            if step_limit is not None: s.max_step = max(step_limit(self.unpack(s.y), *self._last_acc), 1e-9)
+            msg = s.step()
+            if s.status == "failed": raise RuntimeError(f"integration failed at t={s.t}: {msg}")
+            if k < len(ts) and ts[k] <= s.t:
+                f = s.dense_output()
+                while k < len(ts) and ts[k] <= s.t:
+                    if frame(ts[k], self.project(f(ts[k]), ts[k])): return res
+                    k += 1
+            if s.status == "running" and self.m and np.max(np.abs(self._assemble(self.unpack(s.y), s.t, False, False)[0])) > drift_tol:
+                s = start(s.t, self.project(s.y, s.t), s.h_abs)
         return res
 
 

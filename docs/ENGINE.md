@@ -15,7 +15,7 @@ DOP853 between output frames with position and velocity projection after each fr
 | Motor holding a rod against gravity | T = m g (L/2) cos(phi) | 1e-7, sign |
 | Planar four-bar from 3D revolute joints | DOF count, redundancy count | dof 0, 3 redundant rows, solves |
 
-Redundant constraints: dependent rows are found by pivoted QR of the constraint Jacobian and dropped,
+Redundant constraints: dependent rows are found by a greedy test in joint order and dropped,
 so their multipliers are zero. This is the behaviour the SolidWorks help describes
 (`c_Redundant_Mates_SWMotion`: reaction forces at removed mates are zero).
 
@@ -26,22 +26,48 @@ with PyChrono 11.0.0.dev (projectchrono channel, Python 3.12). Scripts: `chrono_
 
 | Problem | Chrono | Own solver |
 |---|---|---|
-| Rod pendulum, revolute, HHT h=1e-4 | angle error 3e-7 rad; joint force error up to 0.71 N (peak force about 49 N) | 1e-7 rad, 1e-6 N |
+| Rod pendulum, revolute: max joint force error over 2 s (peak force 49 N) | Euler implicit linearized: 0.135 N at h=1 ms, 0.034 N at h=0.25 ms (shrinks in proportion to h). HHT: 0.63 N and 0.31 N | 1e-6 N |
 | Slider-crank, motor driven, 3 redundant rows | HHT + SparseQR **fails** (step size collapse). SparseLU fails (zero diagonal). Euler-implicit-linearized works: piston error 1e-6 m at h=0.2 ms, 2.7e-5 m at h=1 ms (first order); APGD 7e-4 m | 9e-9 m at 10 ms output steps, adaptive |
 | Motor torque at t=0.4 s | -7.860 (h=0.2 ms) | -7.836 |
-| Block on 30 deg incline, mu 0.3 (NSC contact) | a = 2.3555 m/s2, closed form 2.3555 | no contact yet |
-| Same, mu 0.7 (sticks) | slid 0.1 mm in 2 s | no contact yet |
-| Ball drop, e = 0.8 and 0.5 (NSC) | rebound apex 0.6405 / 0.2509 m (closed form 0.64 / 0.25) at h=1 ms; at h=0.2 ms e=0.5 gave 0.0636 (wrong, not understood) | no contact yet |
+| Block on 30 deg incline, mu 0.3 (NSC contact) | a = 2.3555 m/s2, closed form 2.3555 | passes within the 4 % test limit |
+| Same, mu 0.7 (sticks, NSC) | slid 0.1 mm in 2 s | under the 3 mm test limit in 1.5 s |
+| Incline with SMC contact | mu 0.3: 2.3566 (h=1 ms), 2.3555 (0.2 ms). mu 0.7 creeps 30 mm (1 ms), 8.7 mm (0.2 ms) in 2 s | as above |
+| Ball drop, e = 0.8 and 0.5 (NSC) | rebound apex 0.6405 / 0.2509 m (closed form 0.64 / 0.25) at h=1 ms; at h=0.2 ms e=0.5 gave 0.0636 (wrong, not understood) | the documented impact law has no restitution input; undamped rebound 0.29999 m from 0.3 m |
+| Ball drop, e = 0.8 and 0.5 (SMC) | 0.721 / 0.332 m at 1 ms, 0.650 / 0.294 m at 0.2 ms | as above |
 
-Reading: Chrono is good at rigid contact and friction, weaker than the own solver on reaction forces, redundant
-constraints and accuracy of driven mechanisms. SolidWorks Motion itself documents a penalty contact law
-(Fn = k g^e + STEP(g,0,0,dmax,cmax) dg/dt, Coulomb friction with transition velocities), not the complementarity model of NSC,
-so Chrono NSC would not reproduce SolidWorks results either.
+Reading: Chrono's errors in the table shrink with the time step, so they are settings, not a fault in Chrono. An earlier
+version of this file quoted a 0.71 N joint force error as a Chrono weakness; that came from the HHT set-up of the test and is
+withdrawn. What remains against Chrono for this program: it needs much smaller steps for the same joint force accuracy, and
+two of the solver combinations tried fail on a mechanism with redundant joints.
+
+Contact models: Chrono has two, NSC (contacts as constraints) and SMC (force from interpenetration times a stiffness, a penalty
+approach; https://api.projectchrono.org/collisions.html). SolidWorks Motion documents a penalty law too. An earlier version of
+this file argued that Chrono could not match SolidWorks because of its contact model; that was wrong, since SMC is the same type.
 
 ## Decision
-Keep the own solver as the engine. Build contact into it following the documented SolidWorks impact and friction laws
-(`HIDD_DVE_SIM_3DCONTACT`, `c_friction_overview_motion`), and use the Chrono scripts above as independent checks
-(incline, restitution). The engine interface (`motion/engine.py`) stays, so a Chrono engine (subprocess in the conda env)
-can be added later if wanted.
+Keep the own solver, because of joint force accuracy and handling of redundant joints. The interface in `motion/engine.py`
+stays, so a Chrono engine can still be added.
 
-MuJoCo (pip) is still untested: its install was blocked and the approval given covered Miniforge only.
+## Contact in the own solver (`motion/contact.py`)
+Shape overlap comes from an existing library, Manifold (Apache 2.0), which works on closed meshes with hollows. The force law is
+the documented SolidWorks one (`HIDD_DVE_SIM_3DCONTACT`, `c_friction_overview_motion`).
+
+| Rejected method | Why |
+|---|---|
+| Convex pieces (CoACD, 12 pieces) | filled the bottom of a 100 mm bowl by 5.5 mm |
+| Nearest surface distance at sample points | wrong and jumping normals next to convex edges, very small time steps |
+
+Chrono's own collision detection was not tested on hollow parts.
+
+| Test | Result |
+|---|---|
+| Ball drop without damping | returns to 0.29999 m of 0.3 m |
+| Block on 30 deg incline | slides (mu 0.3) or sticks (mu 0.7) as calculated |
+| Ball into a hollow bowl | reaches the inner bottom within 0.5 mm, never gains energy |
+| Geneva drive from STEP | wheel within 0.3 deg of the formula (slot clearance allows 0.4), 90 deg per turn |
+| Same, contact force | median within 3 % of inertia x closed-form acceleration; single frames scatter about 5 %, up to 13 % just after the pin enters |
+
+Assumptions, because the SolidWorks help does not document them: penetration is the mean depth over the contact area, and
+friction follows smooth steps between the given speeds. Impact peaks depend directly on the stiffness and damping entered.
+
+MuJoCo is untested: its install was blocked and the approval given covered Miniforge only.

@@ -14,7 +14,7 @@ from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg, NavigationToolb
 from matplotlib.figure import Figure
 
 from .core import quat_to_mat
-from .dialogs import JointDialog, SpringDialog, ForceDialog, GravityDialog, PartDialog
+from .dialogs import JointDialog, SpringDialog, ForceDialog, ContactDialog, GravityDialog, PartDialog
 from .engine import NativeEngine, Engine
 from .project import Project
 from .quantities import CATALOG, COMPONENTS, evaluate
@@ -86,6 +86,7 @@ class MainWindow(W.QMainWindow):
         self.a_joint = self._act(tb, "Add joint / motor", self.add_joint, "act_add_joint", "Mate between two parts, optionally driven by a motor")
         self.a_spring = self._act(tb, "Add spring / damper", self.add_spring, "act_add_spring")
         self.a_force = self._act(tb, "Add force / torque", self.add_force, "act_add_force")
+        self.a_contact = self._act(tb, "Add contact", self.add_contact, "act_add_contact", "Let parts push on each other, with friction")
         self.a_grav = self._act(tb, "Gravity", self.set_gravity, "act_gravity")
         tb.addSeparator()
         self.a_dof = self._act(tb, "Degrees of freedom", self.show_dof, "act_dof")
@@ -143,7 +144,7 @@ class MainWindow(W.QMainWindow):
         add = W.QPushButton("Add curve"); add.setObjectName("plot_add"); add.clicked.connect(self.add_curve)
         clr = W.QPushButton("Clear plot"); clr.setObjectName("plot_clear"); clr.clicked.connect(self.clear_curves)
         trace = W.QPushButton("Trace path in 3D"); trace.setObjectName("plot_trace"); trace.clicked.connect(self.trace_path)
-        for lab, w in (("Category", self.cat), ("Result", self.item), ("Part / joint", self.target), ("Component", self.comp), ("Reaction frame", self.pframe)):
+        for lab, w in (("Category", self.cat), ("Result", self.item), ("Part / joint / pair", self.target), ("Component", self.comp), ("Reaction frame", self.pframe)):
             ctl.addRow(lab, w)
         ctl.addRow(self.use_com); ctl.addRow("Point (world, t=0)", self.pt); ctl.addRow(pickpt)
         ctl.addRow(add); ctl.addRow(clr); ctl.addRow(trace)
@@ -182,7 +183,7 @@ class MainWindow(W.QMainWindow):
 
     def _update_actions(self):
         has = self.project is not None
-        for a in (self.a_save, self.a_joint, self.a_spring, self.a_force, self.a_grav, self.a_dof, self.a_solve): a.setEnabled(has)
+        for a in (self.a_save, self.a_joint, self.a_spring, self.a_force, self.a_contact, self.a_grav, self.a_dof, self.a_solve): a.setEnabled(has)
         res = has and self.project.result is not None
         for a in (self.a_play, self.a_vec, self.a_csv): a.setEnabled(res)
         self.slider.setEnabled(res)
@@ -217,7 +218,9 @@ class MainWindow(W.QMainWindow):
         if kind == "part": self.target.addItems([p.name for p in sc.parts])
         elif kind == "joint": self.target.addItems([j.name for j in sc.joints])
         elif kind == "motor": self.target.addItems([j.name for j in sc.joints if j.motor])
-        self.target.setEnabled(kind != "none"); self.comp.setEnabled(kind in ("part", "joint")); self.pframe.setEnabled(kind == "joint")
+        elif kind == "contact" and self.project.result is not None:
+            for k in self.project.result.contact_force: a, b = k.split(" | "); self.target.addItems([k, f"{b} | {a}"])
+        self.target.setEnabled(kind != "none"); self.comp.setEnabled(kind in ("part", "joint", "contact")); self.pframe.setEnabled(kind == "joint")
 
     # ------------------------------------------------------------------ file
     def open_step(self, checked=False, path=None):
@@ -367,6 +370,11 @@ class MainWindow(W.QMainWindow):
         dlg = ForceDialog(self, self._names(), next_name=self._next("Force", sc.forces))
         if dlg.exec(): sc.forces.append(dlg.result()); self._refresh_tree()
 
+    def add_contact(self):
+        sc = self.project.scene
+        dlg = ContactDialog(self, self._names(), next_name=self._next("Contact", sc.forces))
+        if dlg.exec(): sc.forces.append(dlg.result()); self._refresh_tree()
+
     def set_gravity(self):
         sc = self.project.scene
         old = next((f for f in sc.forces if f.kind == "gravity"), None)
@@ -388,7 +396,7 @@ class MainWindow(W.QMainWindow):
         elif d[0] == "force":
             k = next(i for i, f in enumerate(sc.forces) if f.name == d[1]); f = sc.forces[k]
             dlg = {"spring": lambda: SpringDialog(self, self._names(), f, self.request_pick), "applied": lambda: ForceDialog(self, self._names(), f),
-                   "gravity": lambda: GravityDialog(self, f)}[f.kind]()
+                   "contact": lambda: ContactDialog(self, self._names(), f), "gravity": lambda: GravityDialog(self, f)}[f.kind]()
             if dlg.exec(): sc.forces[k] = dlg.result(); self._refresh_tree()
 
     def _tree_menu(self, pos):
@@ -408,7 +416,7 @@ class MainWindow(W.QMainWindow):
 
     def show_dof(self):
         try:
-            self._read_study(); M = self.engine.build_model(self.project.scene); dof, red = M.dof(); rep = M.redundancy_report()
+            self._read_study(); self.project.prepare_collision(); M = self.engine.build_model(self.project.scene); dof, red = M.dof(); rep = M.redundancy_report()
         except Exception as e:
             self._msg(f"Cannot analyse: {e}"); return
         self._set_analysis(dof, red, rep)
@@ -425,6 +433,8 @@ class MainWindow(W.QMainWindow):
         if self.worker is not None: return
         self._read_study(); sc = self.project.scene
         if not sc.joints and not sc.forces: self._msg("Add joints, forces or gravity first."); return
+        try: self.project.prepare_collision()
+        except Exception as e: self._msg(f"Cannot prepare contact geometry: {e}"); return
         self.timer.stop()
         self.worker = Worker(self.engine, sc, sc.t_end, sc.dt)
         self.worker.progress.connect(self._progress); self.worker.done.connect(self._solved); self.worker.failed.connect(self._failed)
@@ -548,7 +558,7 @@ class MainWindow(W.QMainWindow):
     def trace_path(self):
         res = self.project.result if self.project else None
         tgt = self.target.currentText()
-        if res is None or tgt not in self._names(): self._msg("Solve first and choose a part in 'Part / joint'."); return
+        if res is None or tgt not in self._names(): self._msg("Solve first and choose a part in 'Part / joint / pair'."); return
         pos, _, _ = res.point_kinematics(tgt, self.project.scene.part(tgt).com)
         if len(pos) > 1:
             self.plotter.add_mesh(pv.lines_from_points(pos), color="#ff66cc", line_width=3, name=f"trace_{tgt}", pickable=False)
