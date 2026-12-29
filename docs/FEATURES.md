@@ -80,6 +80,8 @@ default stiffness is our own choice.
 | Element reuse across studies | R+ | `c_motion_element_reuse` |
 
 ## 6. Contact (`c_component_contact`, `HIDD_DVE_SIM_3DCONTACT`, `c_curve_curve_*`, `t_grouping_components_contact`)
+
+Built: rigid contact without penetration (standard) and the elastic law of the help (optional); see ENGINE.md.
 | Feature | Scope | Note |
 |---|---|---|
 | 3D solid body contact; pairs from a selection set, or two contact groups (pairs = n1 x n2, within-group ignored) | R+ | Needs mesh or analytic geometry collision |
@@ -117,6 +119,8 @@ Sensors from results (max, min, average, RMS, value at time) with alert conditio
 | Reflected load mass and inertia (motor sizing) | R | `c_reflected_load_*` |
 | Export to ADAMS (.adm plus geometry) | R+ | `t_exportingtoadams_motion` |
 | Load transfer to finite element stress analysis (stress, deformation, factor of safety; export of loads at a time to SOLIDWORKS Simulation) | X | `c_stress_analysis_motion`. Here: could export loads to the existing FEA app; flexible bodies are not rigid body dynamics |
+
+Built: "Export loads (FEA)" writes all loads of every part over time, format in LOADS_FORMAT.md. Reading it in the FEA app is not built.
 | Animation output (AVI, motion blur, camera, solar, exploded views, rotate model) | X | `c_Animation*`, `HIDD_SAVEANIMATION` |
 | Motion along a path via path mate | R+ | see section 3 |
 

@@ -6,7 +6,7 @@ Feature list with sources and scope: `docs/FEATURES.md`. Engine evaluation: `doc
     .venv\Scripts\python -m motion samples\slider_crank.step
 
 Workflow: Open STEP -> Add joint / motor (pick a hole or face in the 3D view for point and axis) -> optional spring, force, contact, gravity ->
-Degrees of freedom -> Solve -> slider / Play, Reaction vectors, Plots, Export CSV.
+Degrees of freedom -> Solve -> slider / Play, Reaction vectors, Plots, Export CSV, Export loads (FEA) (format: `docs/LOADS_FORMAT.md`).
 
 Tests: `pytest tests` (solver against analytic answers) and `python tests/gui_flow.py`, `python tests/gui_contact.py`, `python tests/gui_joints.py` (real mouse and key events in a visible window; screenshots in `_shots/`).
 The solver sits behind `motion.engine.Engine`, so another engine can replace it.

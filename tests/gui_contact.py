@@ -1,6 +1,6 @@
 """GUI test with real mouse and key events: Geneva drive from STEP, contact added through the dialog, solved, checked and
 plotted. Run as a script: python tests/gui_contact.py"""
-import math, os, sys
+import json, math, os, sys
 import numpy as np
 from PySide6 import QtWidgets as W
 from PySide6.QtCore import QPoint
@@ -33,11 +33,13 @@ def main():
         for n in ("crank", "wheel"):
             c = d.checks[n]; click(c, QPoint(8, c.height() // 2)); check(c.isChecked(), f"{n} ticked by mouse")
         check(d.err.text() == "", "message clears after ticking parts")
+        check(d.model.currentText().startswith("Rigid") and d.rest.isVisible() and not d.k.isVisible(), "rigid contact is the standard choice")
+        choose(d.model, "Elastic (stiffness and damping)"); check(d.k.isVisible() and not d.rest.isVisible(), "elastic contact shows stiffness"); choose(d.model, "Rigid (no penetration)")
         type_into(d.mus, "0.1"); type_into(d.mud, "0.08"); shot(win, "c1_dialog"); d.grab().save(os.path.join(G.SHOTS, "c1_dialog.png")); ok(d)
     run_dialog(contact, lambda: tool(win, "act_add_contact"))
     f = [x for x in win.project.scene.forces if x.kind == "contact"]
     check(len(f) == 1 and f[0].params["parts"] == ["crank", "wheel"], "contact stored for crank and wheel")
-    check(abs(f[0].params["k"] / (3000 * 1000 ** 1.5) - 1) < 1e-9, "stiffness converted from N/mm^1.5 to SI")
+    check(f[0].params["model"] == "rigid" and abs(f[0].params["v_impact"] - 0.01) < 1e-12, "rigid model stored in SI units")
     type_into(win.t_end, "0.7"); type_into(win.dt, "0.005")
     tool(win, "act_solve")
     check(wait(lambda: win.project.result is not None or win.errors, 100), "solve finished")
@@ -54,6 +56,9 @@ def main():
     F = res.contact_force["crank | wheel"]
     check(len(win.curves) == 1 and np.allclose(win.curves[0][2], np.linalg.norm(F, axis=1)), "contact force plotted")
     win.set_frame(k); shot(win, "c3_plot")
+    check("Impacts:" in win.analysis.text() and len(res.impacts) > 0, "impacts listed in the Analysis panel")
+    out = os.path.join(G.SHOTS, "loads.json"); win.export_loads(path=out); d = json.load(open(out))
+    check(win.a_loads.isEnabled() and d["format"] == "motion-loads" and len(d["time"]) == len(res.t), "loads file written")
     check(app.activeModalWidget() is None and not win.errors, f"no error boxes or logged errors {win.errors}")
 
 

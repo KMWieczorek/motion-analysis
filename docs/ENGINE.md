@@ -48,7 +48,25 @@ this file argued that Chrono could not match SolidWorks because of its contact m
 Keep the own solver, because of joint force accuracy and handling of redundant joints. The interface in `motion/engine.py`
 stays, so a Chrono engine can still be added.
 
-## Contact in the own solver (`motion/contact.py`)
+## Rigid contact, the standard method (`motion/rigid.py`)
+
+Parts never overlap: the gap is held at zero, the contact only pushes, friction is Coulomb (a point really sticks). No stiffness or damping value.
+Inputs: restitution, static and dynamic friction, and the speed above which a closing contact counts as an impact (10 mm/s, own choice).
+Impacts give an impulse, never a force. Method: Moreau time stepping, steps of 0.25 ms or less, contacts found by overlap of slightly enlarged parts.
+
+| Case (`tests/test_rigid.py`) | Result |
+|---|---|
+| Ball dropped 0.3 m | impulse m v (1 + e) within 1e-5 N s; rebound 0.0750 m for e = 0.5 (exact 0.0750) |
+| Block on 30 deg slope | mu 0.3: slide matches the formula to 1e-8 m; mu 0.7: does not move. Friction force correct in size and direction |
+| Ball in hollow CAD bowl | largest overlap 0.0002 mm |
+| Geneva drive | wheel within 0.13 deg of the formula (clearance allows more), contact force median within 3 %, single frames up to 12 % |
+| Loads file | forces and moments on the Geneva wheel, added up from the file alone, balance within 2 % of the largest load |
+
+Limits: forces are means over one output step; the split between several contact points or redundant joints is not determined for rigid
+bodies and is marked in the results; the CAD faces are triangles (0.02 mm tolerance), which causes the scatter in single frames; cannot be combined with
+bushings or with elastic contact in one study; parts must not overlap at the start. Geneva: about 20 s per simulated second.
+
+## Elastic contact, optional (`motion/contact.py`)
 Shape overlap comes from an existing library, Manifold (Apache 2.0), which works on closed meshes with hollows. The force law is
 the documented SolidWorks one (`HIDD_DVE_SIM_3DCONTACT`, `c_friction_overview_motion`).
 

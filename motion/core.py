@@ -733,6 +733,30 @@ class Model:
                 keep.append(i); Q = np.vstack([Q, r / rn])
         return np.array(keep, int)
 
+    def row_of(self, c): return next(r for r, x in zip(self.row0, self.constraints) if x is c)
+
+    def shared_load(self, S, t=0.0, extra=None):
+        """Which reactions rigid bodies do not determine: loads that can be changed without changing the motion.
+        extra: list of (key, rows on the generalized velocities) for closed contacts. Returns (joint names, keys)."""
+        _, G, _, _ = self._assemble(S, t, False, False); extra = extra or []
+        A = np.vstack([G] + [r for _, r in extra]) if extra else G
+        if not len(A): return [], []
+        A = A / np.maximum(np.linalg.norm(A, axis=1), 1e-30)[:, None]
+        U, s, _ = np.linalg.svd(A); N = U[:, int((s > 1e-7 * max(s[0], 1e-30)).sum()):]       # A^T N = 0
+        def free(rows, B): return N.shape[1] > 0 and np.abs(B.T @ N[rows]).max() > 1e-6
+        jn = []
+        for jt in self.joints:
+            for b in {jt.i, jt.j} & set(self.col):
+                o = self.col[b]; idx = [self.row_of(c) + k for c in jt.constraints if not (jt.flex and any(c is x for x in jt.flex.cs)) for k in range(c.rows)]
+                if idx and free(idx, A[idx][:, o:o + 6]): jn.append(jt.name); break
+        keys, k0 = [], len(G); per = {}
+        for key, rows in extra: per.setdefault(key, []).extend(range(k0, k0 + len(rows))); k0 += len(rows)
+        for key, idx in per.items():
+            for b in set(key) & set(self.col):
+                o = self.col[b]
+                if free(idx, A[idx][:, o:o + 6]): keys.append(key); break
+        return jn, keys
+
     def redundancy_report(self):
         """{joint name: (rows dropped, rows total)} at the initial configuration (only joints with dropped rows)."""
         self._layout()
@@ -956,6 +980,19 @@ class Result:
 
     def constraint_residual(self):
         return np.array([np.max(np.abs(self.model._assemble(f.S, f.t, False, False)[0]), initial=0.0) for f in self.frames])
+
+    def joint_loads(self, joint: Joint):
+        """{body index: (force[n,3], moment about the centre of mass[n,3])} on every body the joint or coupling acts on."""
+        m, out = self.model, {}; n = len(self.frames)
+        for k, fr in enumerate(self.frames):
+            soft = dict(zip(map(id, joint.flex.cs), joint.flex.lam(fr.S, fr.t))) if joint.flex else {}
+            for c in joint.constraints:
+                if id(c) in soft: lam = soft[id(c)]
+                else: r0 = m.row_of(c); lam = fr.lam[r0:r0 + c.rows]
+                if isinstance(c, GearMesh): c.orient(lam)
+                for bi, blk in c.blocks(fr.S, fr.t):
+                    f = -blk.T @ lam; F, T = out.setdefault(bi, (np.zeros((n, 3)), np.zeros((n, 3)))); F[k] += f[:3]; T[k] += f[3:]
+        return out
 
     def joint_reaction(self, joint: Joint, frame="world"):
         """Force and moment exerted ON body j BY the joint, moment taken about the joint point.

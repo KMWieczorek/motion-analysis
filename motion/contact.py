@@ -44,6 +44,7 @@ class CollisionShape:
         bad = f"the surface mesh of '{name}' is not closed, so contact cannot be calculated for it"
         if not m.is_watertight: raise ValueError(bad)
         if m.volume < 0: m.invert()
+        self.name, self.verts, self.faces = name, np.array(m.vertices, float), np.array(m.faces, np.int64)
         self.centre = m.bounds.mean(axis=0); self.half = m.extents / 2
         self.solid = manifold3d.Manifold(manifold3d.Mesh64(np.array(m.vertices, np.float64), np.array(m.faces, np.uint64))).as_original()
         if self.solid.status() != manifold3d.Error.NoError or self.solid.is_empty(): raise ValueError(bad)
@@ -94,9 +95,9 @@ class ContactForce(Force):
         return smooth_step(s, self.v_s, self.mu_s, self.v_d, self.mu_d)
 
     def apply(self, S, t, F, T, model):
-        self.last = {}
+        self.last = {}; self.where = {}
         for i, j in self.pairs:
-            tot = np.zeros(3)
+            tot = np.zeros(3); mom = np.zeros(3); wp = np.zeros(3); wt = 0.0
             for vol, area, av, p, J in overlap(self.shapes[i], S.r[i], S.A[i], self.shapes[j], S.r[j], S.A[j]):
                 L = np.linalg.norm(av)
                 if L < 1e-9 * area: continue                    # balanced all round, no net push
@@ -115,8 +116,9 @@ class ContactForce(Force):
                 m = m - c * (X @ J @ X.T @ wr)                  # damping spread over the patch: stops rocking
                 F[i] += f; T[i] += cross(p - S.r[i], f) + m
                 F[j] -= f; T[j] -= cross(p - S.r[j], f) + m
-                tot += f
+                tot += f; mom += cross(p, f) + m; L = np.linalg.norm(f); wp += L * p; wt += L
             self.last[(i, j)] = tot
+            if wt > 0: self.where[(i, j)] = (wp / wt, mom - cross(wp / wt, tot))        # point, moment on i about it
 
     def max_step(self, S, a, al):
         """Longest time step that cannot jump over a contact, from the gaps, speeds and accelerations of the pairs."""
@@ -133,4 +135,5 @@ class ContactForce(Force):
         return h
 
     def snapshot(self):
-        return {k: v.copy() for k, v in self.last.items()}
+        z = np.zeros(3)
+        return {k: (v.copy(), *self.where.get(k, (z, z))) for k, v in self.last.items()}

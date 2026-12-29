@@ -5,9 +5,13 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 
+import math
+
 import numpy as np
 
 from .core import Model, Gravity, SpringDamper, AppliedForce, quat_to_mat, quat_from_mat
+from .loads import part_loads
+from .rigid import simulate_rigid
 from .scene import Scene, GROUND, MOTOR_JOINTS
 
 
@@ -43,6 +47,12 @@ class RunResult:
     coupling_effort: dict = field(default_factory=dict)  # coupling name -> (T,) tooth force (gear, rack) or effort on the driven part
     joint_motion: dict = field(default_factory=dict)  # joint name -> (T,) rad (revolute, cylindrical, screw) or m (prismatic) from the start pose
     joint_point: np.ndarray | None = None  # (T,J,3) where each joint reaction acts
+    contact_point: dict = field(default_factory=dict)    # 'A | B' -> (T,3) where that force acts (load centre)
+    contact_moment: dict = field(default_factory=dict)   # 'A | B' -> (T,3) moment on A about that point
+    impacts: list = field(default_factory=list)          # rigid contact: dict(t, a, b, point, normal, impulse (on b, N s), moment, speed, joints)
+    shared: dict = field(default_factory=dict)           # joint name or 'A | B' -> (T,) True where rigid bodies do not determine the load
+    averaged: bool = False                               # forces and accelerations are means over one output interval
+    loads: list = field(default_factory=list)            # see motion/loads.py
     motor_power: dict = field(default_factory=dict)   # joint name -> (T,) W, effort x relative rate
 
     def body(self, name): return self.body_names.index(name)
@@ -86,7 +96,7 @@ class NativeEngine(Engine):
             M.add_body(p.name, p.mass, np.array(p.inertia), r=p.com, v=p.initial_velocity,
                        w=p.initial_angular_velocity, fixed=p.fixed)
         def body(n): return M.ground if n == GROUND else M.body(n)
-        self.joint_map = {}; self.contacts = []; cache = {}
+        self.joint_map = {}; self.contacts = []; self.rigid = []; self.shapes = {}; cache = {}
         for j in scene.joints:
             a, b = body(j.a), body(j.b)
             mo = j.motor.function() if j.motor else None
@@ -150,6 +160,9 @@ class NativeEngine(Engine):
                     if n not in scene.collision: raise ValueError(f"no collision geometry for part '{n}'")
                     if n not in cache: cache[n] = CollisionShape(scene.collision[n]["v"], scene.collision[n]["f"], n)
                     shapes[i] = cache[n]
+                if p.get("model", "elastic") == "rigid":
+                    self.rigid.append((pairs, dict(e=p.get("e", 0.0), mu_s=p.get("mu_s", 0.0), mu_d=p.get("mu_d", 0.0), v_slide=p.get("v_slide", 1e-3), v_impact=p.get("v_impact", 0.01))))
+                    self.shapes.update(shapes); continue
                 cf = ContactForce(shapes, pairs, k=p.get("k", 1e6), exp=p.get("exp", 1.5), cmax=p.get("cmax", 50.0), dmax=p.get("dmax", 1e-4),
                                   mu_s=p.get("mu_s", 0.3), mu_d=p.get("mu_d", 0.25), v_s=p.get("v_s", 1e-4), v_d=p.get("v_d", 1e-2))
                 M.add_force(cf); self.contacts.append(cf)
@@ -165,9 +178,19 @@ class NativeEngine(Engine):
         def cb(t, te):
             snaps.append([c.snapshot() for c in self.contacts])
             return progress(t, te) if progress else False
-        if self.contacts:                       # stiff: implicit integrator, steps short enough not to miss a contact
+        flex = any(j.flex for j in M.joints); hits = None; st = None
+        if self.rigid:
+            if self.contacts: raise ValueError("use either rigid or elastic contact in one study, not both")
+            if flex: raise ValueError("bushings need elastic contact: rigid contact works with rigid joints only")
+            h = 2.5e-4
+            for f in M.forces:                  # short enough for the stiffest spring or damper
+                if isinstance(f, SpringDamper):
+                    m = 0.1 * min(M.bodies[b].mass for b in (f.i, f.j) if not M.bodies[b].fixed)
+                    h = min([h] + [0.5 * math.sqrt(m / f.k)] * (f.k > 0) + [0.5 * m / f.c] * (f.c > 0))
+            res, hits, st = simulate_rigid(M, self.shapes, self.rigid, t_end, dt, h, progress)
+        elif self.contacts:                     # stiff: implicit integrator, steps short enough not to miss a contact
             res = M.simulate_stiff(t_end, dt, callback=cb, step_limit=lambda S, a, al: min(c.max_step(S, a, al) for c in self.contacts))
-        elif any(j.flex for j in M.joints):
+        elif flex:
             res = M.simulate_stiff(t_end, dt, rtol=1e-6, atol=1e-9, jac_step=1e-7, callback=cb)
         else:
             res = M.simulate(t_end, dt, callback=cb)
@@ -196,11 +219,25 @@ class NativeEngine(Engine):
         out.joint_motion, out.joint_point = motion, pts
         out.coupling_effort = {c.name: res.coupling_effort(self.joint_map[c.name]) for c in scene.couplings}
         out.motor_power = pw; out.redundancy = rep
+        def add(pair, F, P, Mo):
+            key = f"{names[pair[0]]} | {names[pair[1]]}"
+            if key in out.contact_force:                                   # same pair in two contacts: one resultant
+                F0, P0, M0 = out.contact_force[key], out.contact_point[key], out.contact_moment[key]
+                w0, w = np.linalg.norm(F0, axis=1), np.linalg.norm(F, axis=1); Q = (w0[:, None] * P0 + w[:, None] * P) / np.maximum(w0 + w, 1e-300)[:, None]
+                Mo = M0 + Mo + np.cross(P0 - Q, F0) + np.cross(P - Q, F); F, P = F0 + F, Q
+            out.contact_force[key], out.contact_point[key], out.contact_moment[key] = F, P, Mo
         for ci, cf in enumerate(self.contacts):
-            for pair in cf.pairs:
-                key = f"{M.bodies[pair[0]].name} | {M.bodies[pair[1]].name}"
-                fc = np.array([sn[ci][pair] for sn in snaps])
-                out.contact_force[key] = out.contact_force.get(key, 0.0) + fc
+            for pair in cf.pairs: add(pair, *(np.array([sn[ci][pair][k] for sn in snaps]) for k in range(3)))
+        if st is not None:
+            out.averaged = True; z = (np.zeros(3),) * 3
+            for pair in dict.fromkeys(tuple(q) for pairs, _ in self.rigid for q in pairs):
+                F1, P1, M1 = (np.array([h.get(pair, z)[k] for h in hits]) for k in range(3)); add(pair, -F1, P1, -M1)
+            for x in st.impacts:
+                x = dict(x); x["a"], x["b"] = names[x.pop("i")], names[x.pop("j")]; out.impacts.append(x)
+        nb = [names[b.index] for b in M.bodies]; sh = st.shared if st is not None else [M.shared_load(res.frames[0].S)] * T
+        for k, (js, ps) in enumerate(sh[:T]):
+            for key in js + [f"{nb[a]} | {nb[b]}" for a, b in ps]: out.shared.setdefault(key, np.zeros(T, bool))[k] = True
+        out.loads = part_loads(M, res, scene, self.joint_map, out)
         if res.cancelled: out.warnings.append("Calculation cancelled; results end early.")
         if res.initial_residual > 1e-4:
             out.warnings.append(f"Joints did not match the CAD pose (max initial error {res.initial_residual*1e3:.3g} mm); parts were moved to satisfy them.")

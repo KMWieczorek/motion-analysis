@@ -16,6 +16,7 @@ from matplotlib.figure import Figure
 from .core import quat_to_mat
 from .dialogs import JointDialog, CouplingDialog, BushingDialog, SpringDialog, ForceDialog, ContactDialog, GravityDialog, PartDialog
 from .engine import NativeEngine, Engine
+from .loads import export_loads
 from .project import Project
 from .quantities import CATALOG, COMPONENTS, evaluate
 from .scene import GROUND, ForceDef, MOTOR_JOINTS
@@ -99,6 +100,7 @@ class MainWindow(W.QMainWindow):
         self.a_vec = self._act(tb, "Reaction vectors", self.toggle_vectors, "act_vectors"); self.a_vec.setCheckable(True)
         self.a_plot = self._act(tb, "Plots", lambda: self.plot_dock.setVisible(True), "act_plots")
         self.a_csv = self._act(tb, "Export CSV", self.export_csv, "act_csv")
+        self.a_loads = self._act(tb, "Export loads (FEA)", self.export_loads, "act_loads", "Forces, moments, points and inertia loads of every part over time")
 
         self.plotter = QtInteractor(self); self.plotter.set_background("#1b1c1f")
         self.plotter.add_axes()
@@ -190,7 +192,7 @@ class MainWindow(W.QMainWindow):
         has = self.project is not None
         for a in (self.a_save, self.a_joint, self.a_coup, self.a_spring, self.a_force, self.a_contact, self.a_grav, self.a_dof, self.a_solve): a.setEnabled(has)
         res = has and self.project.result is not None
-        for a in (self.a_play, self.a_vec, self.a_csv): a.setEnabled(res)
+        for a in (self.a_play, self.a_vec, self.a_csv, self.a_loads): a.setEnabled(res)
         self.slider.setEnabled(res)
 
     def _refresh_tree(self):
@@ -468,11 +470,15 @@ class MainWindow(W.QMainWindow):
             self._msg(f"Cannot analyse: {e}"); return
         self._set_analysis(dof, red, rep)
 
-    def _set_analysis(self, dof, red, rep):
+    def _set_analysis(self, dof, red, rep, res=None):
         txt = f"Degrees of freedom (motors applied): {dof}\nRedundant constraint rows: {red}"
         if rep:
             txt += "\nZero reaction force/moment assigned in (redundant): " + ", ".join(f"{n} ({d} of {t} rows)" for n, (d, t) in rep.items())
             txt += "\nWhich joint of a dependent set is blamed follows the order the joints were added. Reactions there are not reliable; remove the redundancy (joints that lock less, such as inline or spherical) or choose bushings under Study."
+        if res is not None:
+            if res.shared: txt += "\nLoads not determined by rigid body mechanics (one possible split is shown): " + ", ".join(res.shared)
+            if res.impacts:
+                txt += f"\nImpacts: {len(res.impacts)}" + "".join(f"\n  t = {x['t']:.4f} s: {x['a']} - {x['b']}, {np.linalg.norm(x['impulse']):.4g} N·s, at {x['speed'] * 1e3:.4g} mm/s" for x in res.impacts[:50])
         self.analysis.setText(txt)
 
     # ------------------------------------------------------------------ solve
@@ -508,7 +514,7 @@ class MainWindow(W.QMainWindow):
         msg = f"Solved: {len(res.t)} frames, {res.dof} DOF, max constraint error {res.constraint_residual.max():.2e} m"
         if res.warnings: msg += "  |  " + "  ".join(res.warnings)
         self.statusBar().showMessage(msg)
-        self._set_analysis(res.dof, res.redundant, res.redundancy)
+        self._set_analysis(res.dof, res.redundant, res.redundancy, res)
         self.clear_curves()
 
     # ------------------------------------------------------------------ animation
@@ -612,6 +618,14 @@ class MainWindow(W.QMainWindow):
         path, _ = W.QFileDialog.getSaveFileName(self, "Export CSV", "results.csv", "CSV (*.csv)")
         if not path: return
         self.save_csv(path)
+
+    def export_loads(self, checked=False, path=None):
+        res = self.project.result
+        if path is None: path, _ = W.QFileDialog.getSaveFileName(self, "Export loads for FEA", "loads.json", "Motion loads (*.json)")
+        if not path: return
+        try: d = export_loads(path, res, self.project.scene)
+        except Exception as e: self._msg(f"Could not export loads: {e}"); return
+        self.statusBar().showMessage(f"Loads written: {len(d['parts'])} parts, {len(d['time'])} time steps, {len(d['impacts'])} impacts")
 
     def save_csv(self, path):
         t = self.curves[0][1]

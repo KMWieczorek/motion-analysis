@@ -1,0 +1,312 @@
+"""Rigid contact: no penetration, no contact stiffness.
+
+At a contact the gap cannot become negative, the normal force only pushes, and it acts only while the gap is closed (Signorini);
+friction is Coulomb: a point sticks until mu_s Fn is reached and slides against mu_d Fn. Time stepping after Moreau: every step
+solves the end velocities, joint impulses and contact impulses together, so contact forces need no stiffness or damping value.
+
+Impacts: a rigid impact takes no time. When parts meet faster than v_impact, the motion stops at the moment of touching, the
+speeds jump (Newton's law with restitution e) and the impulse is stored in `impacts`. Impulses are never mixed into the forces.
+
+Forces at an output time are the mean over one output interval centred on it, so m a = sum of forces holds exactly for the
+reported (mean) acceleration. Contacts are found by overlapping part a, enlarged by MARGIN, with part b (Manifold library).
+How several points of one contact share a load is not determined for rigid bodies; the solver returns the most even split.
+"""
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+
+import numpy as np
+
+from .core import Frame, GearMesh, Result, cross, perpendicular_pair, quat_from_rotvec, quat_mul, quat_to_mat
+
+MARGIN = 2e-5           # m, search distance; contacts are held at zero gap, not at this distance
+TOUCH = 2e-7            # m, gap error accepted without correction
+
+
+@dataclass
+class Point:
+    i: int; j: int
+    p: np.ndarray       # world
+    n: np.ndarray       # unit normal, pushes j away from i
+    gap: float
+    law: dict
+
+
+def inflate(shape):
+    """The part's solid with every face moved outwards by MARGIN (cached on the shape)."""
+    if getattr(shape, "big", None) is None:
+        import manifold3d
+        import trimesh
+        m = trimesh.Trimesh(shape.verts, shape.faces, process=False)
+        d = np.zeros_like(shape.verts); inc = [[] for _ in d]
+        for f, n in zip(m.faces, m.face_normals):
+            for v in f: inc[v].append(n)
+        for v, N in enumerate(inc):
+            N = np.array(N); keep = []
+            for n in N:
+                if all(n @ k < 1 - 1e-9 for k in keep): keep.append(n)
+            d[v] = np.linalg.lstsq(np.array(keep), np.ones(len(keep)), rcond=1e-4)[0]
+            L = np.linalg.norm(d[v])
+            if L > 5: d[v] *= 5 / L
+        shape.big = manifold3d.Manifold(manifold3d.Mesh64(shape.verts + MARGIN * d, shape.faces.astype(np.uint64))).as_original()
+        if shape.big.status() != manifold3d.Error.NoError or shape.big.is_empty(): raise ValueError(f"could not prepare '{shape.name}' for rigid contact")
+    return shape.big
+
+
+def _pick(P, t, n):
+    """Few points that hold the same load: the closest one and the outermost ones in the contact plane."""
+    k = np.nonzero(t > 0.5 * min(MARGIN, t.max()))[0]
+    if len(k) <= 4: return k
+    f, g = perpendicular_pair(n); q = P[k] @ np.array([f, g]).T; q = q - q.mean(axis=0); out = [int(np.argmax(t[k]))]
+    for a in np.arange(8) * math.pi / 4 + 0.1:
+        out.append(int(np.argmax(q @ [math.cos(a), math.sin(a)])))
+    return k[sorted(set(out))]
+
+
+def _thickness(o, d, T):
+    """Distance from the points o along d to the triangles T (n,3,3); 0 where nothing is hit."""
+    e1, e2 = T[:, 1] - T[:, 0], T[:, 2] - T[:, 0]; h = np.cross(d, e2); det = np.einsum("ij,ij->i", e1, h); ok = np.abs(det) > 1e-30
+    if not ok.any(): return np.zeros(len(o))
+    e1, e2, h, det, v0 = e1[ok], e2[ok], h[ok], det[ok], T[ok, 0]
+    s = o[:, None] - v0[None]; u = np.einsum("abi,bi->ab", s, h) / det; q = np.cross(s, e1[None]); v = q @ d / det
+    w = np.einsum("abi,bi->ab", q, e2) / det
+    return np.where((u >= -1e-9) & (v >= -1e-9) & (u + v <= 1 + 1e-9) & (w > 0), w, 0).max(axis=1)
+
+
+def find(a, ra, Aa, b, rb, Ab, i, j, law, grow=MARGIN):
+    """Contact points between shape a (body i) and shape b (body j) with a gap below MARGIN; negative gap = penetration."""
+    d = rb + Ab @ b.centre - ra - Aa @ a.centre
+    if np.any(np.abs(d) > np.abs(Aa) @ a.half + np.abs(Ab) @ b.half + 2 * grow): return []
+    both = inflate(a) ^ b.solid.transform(np.column_stack([Aa.T @ Ab, Aa.T @ (rb - ra)]))
+    if both.is_empty(): return []
+    out = []; ida = a.big.original_id()
+    def add(P, n, t, sel):
+        for k in sel: out.append(Point(i, j, ra + Aa @ P[k], Aa @ n, MARGIN - float(t[k]), law))
+    for reg in both.decompose():
+        me = reg.to_mesh64(); V = np.asarray(me.vert_properties)[:, :3]; f = np.asarray(me.tri_verts).astype(np.int64)
+        isa = np.repeat(np.asarray(me.run_original_id), np.diff(np.asarray(me.run_index).astype(np.int64)) // 3) == ida
+        o = V.mean(axis=0); X = V - o; T = X[f]; cr = 0.5 * np.cross(T[:, 1] - T[:, 0], T[:, 2] - T[:, 0]); ar = np.linalg.norm(cr, axis=1)
+        av = cr[isa].sum(axis=0); L = np.linalg.norm(av); Sa, Sb = ar[isa].sum(), ar[~isa].sum()
+        if min(Sa, Sb) <= 0: continue
+        vol = abs(np.einsum("ij,ij->", T[:, 0], cr)) / 3
+        wrapped = L < 0.97 * Sa and reg.hull().volume() > 1.3 * vol
+        if not wrapped and L > 1e-12 * Sa:
+            n = av / L; s = X @ n
+            if L > (1 - 1e-5) * Sa: t = s.max() - s                                       # flat face of a, corners of b
+            elif L > (1 - 1e-5) * Sb: t = s - s.min()                                     # flat face of b, corners of a
+            else:                                                                         # edge on edge, or two curved faces
+                c = (T.mean(axis=1) * ar[:, None]).sum(axis=0) / ar.sum(); add((c + o)[None], n, np.array([s.max() - s.min()]), [0]); continue
+            add(V, n, t, _pick(X, t, n)); continue
+        rest = np.nonzero(isa & (ar > 0))[0]; N = cr / np.maximum(ar, 1e-300)[:, None]       # wrapped contact: one normal per face direction
+        rest = rest[np.argsort(-ar[rest])]
+        while len(rest):
+            g = N[rest] @ N[rest[0]] > 0.996; grp = rest[g]; rest = rest[~g]
+            if ar[grp].sum() < 0.02 * Sa: continue
+            n = cr[grp].sum(axis=0); n /= np.linalg.norm(n); P = T[grp].reshape(-1, 3); P = P + 0.05 * (P.mean(axis=0) - P)
+            t = _thickness(P, -n, T[~isa])
+            if t.max() > 0: add(P + o - n * t[:, None], n, t, _pick(P, t, n))
+    return out
+
+
+def solve_contacts(W, q, b, mu, tol=1e-11):
+    """Impulses r (normal, two tangential per contact) with v = W r + q: vn >= b, rn >= 0, one of them at its limit; friction in
+    the disc mu rn against the sliding direction. Newton on the Alart-Curnier equations; projected Gauss-Seidel if that stalls."""
+    m = len(b); d = np.maximum(np.einsum("ii->i", W).reshape(m, 3).mean(axis=1), 1e-300); W = W + np.diag(np.repeat(1e-9 * d.max() + 0 * d, 3))
+    rho = np.repeat(1 / d, 3); q = q.copy(); q[::3] -= b; scale = max(np.abs(q).max(), 1e-9)
+    def residual(r):
+        x = r - rho * (W @ r + q); z = np.empty_like(r); z[::3] = np.maximum(x[::3], 0); lim = mu * z[::3]
+        T = x.reshape(m, 3)[:, 1:]; s = np.linalg.norm(T, axis=1); k = np.where(s > lim, lim / np.maximum(s, 1e-300), 1.0)
+        z.reshape(m, 3)[:, 1:] = T * k[:, None]
+        return r - z, x, s, lim
+    r = np.zeros(3 * m); F, x, s, lim = residual(r); err = np.abs(F / rho).max(); I = np.eye(3 * m)
+    for _ in range(40):
+        if err < tol * scale: return r
+        B = I - rho[:, None] * W; Z = np.zeros_like(B)                                  # Z = d(projection)/dr
+        for c in range(m):
+            k = 3 * c
+            if x[k] > 0: Z[k] = B[k]
+            if s[c] <= lim[c]: Z[k + 1:k + 3] = B[k + 1:k + 3]
+            elif s[c] > 0:
+                e = x[k + 1:k + 3] / s[c]
+                Z[k + 1:k + 3] = lim[c] / s[c] * (B[k + 1:k + 3] - np.outer(e, e @ B[k + 1:k + 3])) + mu[c] * np.outer(e, Z[k])
+        try: dr = -np.linalg.solve(I - Z, F)
+        except np.linalg.LinAlgError: break
+        for a in (1.0, 0.5, 0.25, 0.1, 0.02):
+            new = residual(r + a * dr); e2 = np.abs(new[0] / rho).max()
+            if e2 < err: r = r + a * dr; F, x, s, lim = new; err = e2; break
+        else: break
+    for _ in range(3000):
+        old = r.copy()
+        for c in range(m):
+            k = 3 * c; r[k] = max(0.0, r[k] - (W[k] @ r + q[k]) / W[k, k]); wt = max(W[k + 1, k + 1], W[k + 2, k + 2])
+            t = r[k + 1:k + 3] - (W[k + 1:k + 3] @ r + q[k + 1:k + 3]) / wt; L = np.linalg.norm(t); lim_ = mu[c] * r[k]
+            r[k + 1:k + 3] = t if L <= lim_ else t * lim_ / L
+        if np.abs((r - old) / rho).max() < 1e-8 * scale: break
+    return r
+
+
+class RigidStepper:
+    """laws: list of (pairs, law); law = dict(e, mu_s, mu_d, v_slide, v_impact)."""
+
+    def __init__(self, model, shapes, laws):
+        self.M, self.shapes, self.laws = model, shapes, laws
+        model._layout(); self.impacts = []; self.last = ([], np.zeros(0), None)
+
+    # -- linear algebra in generalized velocities (6 per moving body)
+    def setup(self, S, t):
+        M = self.M; nd = M.nd; Mi = np.zeros((nd, nd)); F = np.zeros((len(M.bodies), 3)); T = np.zeros_like(F)
+        for f in M.forces: f.apply(S, t, F, T, M)
+        fr = np.zeros(nd)
+        for bi in M.dyn_idx:
+            b = M.bodies[bi]; c = M.col[bi]; Iw = S.A[bi] @ b.inertia @ S.A[bi].T
+            Mi[c:c + 3, c:c + 3] = np.eye(3) / b.mass; Mi[c + 3:c + 6, c + 3:c + 6] = np.linalg.inv(Iw)
+            fr[c:c + 3] = F[bi]; fr[c + 3:c + 6] = T[bi] - cross(S.w[bi], Iw @ S.w[bi])
+        phi, G, vel, _ = M._assemble(S, t, False, True)
+        keep = M._independent_rows(G); self.Mi, self.fr, self.phi, self.G, self.vel, self.keep = Mi, fr, phi, G[keep], vel, keep
+        self.MG = Mi @ self.G.T; self.Ai = np.linalg.inv(self.G @ self.MG) if len(keep) else np.zeros((0, 0))
+
+    def jac(self, pts, S):
+        J = np.zeros((3 * len(pts), self.M.nd))
+        for c, P in enumerate(pts):
+            f, g = perpendicular_pair(P.n)
+            for k, d in enumerate((P.n, f, g)):
+                for b, s in ((P.j, 1.0), (P.i, -1.0)):
+                    if b in self.M.col: o = self.M.col[b]; J[3 * c + k, o:o + 3] = s * d; J[3 * c + k, o + 3:o + 6] = s * cross(P.p - S.r[b], d)
+        return J
+
+    def solve(self, u_free, vel, J, b, mu):
+        """End velocities, joint impulses (all rows, zero for dropped ones) and contact impulses."""
+        ub = u_free - self.MG @ (self.Ai @ (self.G @ u_free - vel)); r = np.zeros(0)
+        if len(b):
+            MJ = self.Mi @ J.T; X = MJ - self.MG @ (self.Ai @ (self.G @ MJ))
+            r = solve_contacts(J @ X, J @ ub, b, mu); ub = ub + X @ r; u_free = u_free + MJ @ r
+        L = np.zeros(self.M.m); L[self.keep] = self.Ai @ (self.G @ u_free - vel)
+        return ub, L, r
+
+    # -- state helpers
+    def vel_of(self, S): return np.concatenate([np.r_[S.v[b], S.w[b]] for b in self.M.dyn_idx])
+
+    def set_vel(self, S, u):
+        for b in self.M.dyn_idx: c = self.M.col[b]; S.v[b], S.w[b] = u[c:c + 3], u[c + 3:c + 6]
+
+    def copy(self, S):
+        n = type(S)(S.r.copy(), S.q.copy(), S.v.copy(), S.w.copy()); n.aux = S.aux.copy(); return n
+
+    def drift(self, S, h):
+        """Move the positions with the current speeds for h."""
+        aux = np.array([S.aux[c.k] + h * c.rate(S) for c in self.M.coords])
+        for b in self.M.dyn_idx:
+            S.r[b] = S.r[b] + h * S.v[b]; S.q[b] = quat_mul(quat_from_rotvec(h * S.w[b]), S.q[b]); S.q[b] /= np.linalg.norm(S.q[b]); S.A[b] = quat_to_mat(S.q[b])
+        S.aux = aux
+
+    def contacts(self, S):
+        out = []
+        for pairs, law in self.laws:
+            for i, j in pairs: out += find(self.shapes[i], S.r[i], S.A[i], self.shapes[j], S.r[j], S.A[j], i, j, law)
+        return out
+
+    def correct(self, S, t, pts, J):
+        """Remove joint drift and any remaining overlap by moving the parts, without changing their speeds."""
+        phi, G, _, _ = self.M._assemble(S, t, False, False); k = self.keep
+        n = [c for c, P in enumerate(pts) if P.gap < -TOUCH]
+        if not n and np.abs(phi).max(initial=0) < 1e-10: return
+        R = np.vstack([G[k]] + [J[3 * c][None] for c in n]); y = np.r_[-phi[k], [-pts[c].gap for c in n]]
+        MR = self.Mi @ R.T; dx = MR @ np.linalg.lstsq(R @ MR, y, rcond=1e-9)[0]
+        self.M._apply_dx(S, dx); S.aux = np.array([c.value(S) for c in self.M.coords])
+
+    # -- one step of length h from (S, t); returns the time really advanced
+    def step(self, S, t, h, rec):
+        M = self.M; mid = self.copy(S); self.drift(mid, h / 2); pts = self.contacts(mid); u = self.vel_of(S)
+        J = self.jac(pts, mid) if pts else np.zeros((0, M.nd)); v = (J @ u).reshape(-1, 3)
+        hit = [c for c, P in enumerate(pts) if v[c, 0] < -P.law["v_impact"] and P.gap + h / 2 * v[c, 0] < 0]
+        if hit:
+            tau = min(h / 2 + pts[c].gap / -v[c, 0] for c in hit)
+            if tau > 1e-3 * h and tau > 1e-9:                               # go to the moment of touching first
+                h = min(tau, h); mid = self.copy(S); self.drift(mid, h / 2)
+                pts = [P for c, P in enumerate(pts) if c not in hit]; J = self.jac(pts, mid) if pts else np.zeros((0, M.nd)); v = (J @ u).reshape(-1, 3)
+            else: self.impact(S, t, pts, J, v, u); return 0.0
+        self.setup(mid, t + h / 2)
+        mu = np.array([P.law["mu_s"] if np.hypot(*v[c, 1:]) < P.law["v_slide"] else P.law["mu_d"] for c, P in enumerate(pts)])
+        b = np.array([-2 * max(P.gap, 0) / h for P in pts])
+        un, L, r = self.solve(u + h * self.Mi @ self.fr, self.vel, J, b, mu)
+        k = 0
+        for c in M.constraints:                                             # tooth flank for the next step
+            if isinstance(c, GearMesh): c.orient(L[k:k + 1])
+            k += c.rows
+        mid0 = mid.r.copy(); S.r, S.q, S.A, S.aux = mid.r, mid.q, mid.A, mid.aux; self.set_vel(S, un); self.drift(S, h / 2)
+        self.correct(S, t + h, pts, J)
+        self.last = (pts, r, J); rec(h, (un - u), L, pts, r, mid0)
+        return h
+
+    def impact(self, S, t, pts, J, v, u):
+        self.setup(S, t); law = [P.law for P in pts]
+        b = np.array([-l["e"] * v[c, 0] if v[c, 0] < -l["v_impact"] else 0.0 for c, l in enumerate(law)])
+        un, L, r = self.solve(u, self.vel, J, b, np.array([l["mu_d"] for l in law])); self.set_vel(S, un)
+        groups = {}
+        for c, P in enumerate(pts):
+            f, g = perpendicular_pair(P.n); I = r[3 * c] * P.n + r[3 * c + 1] * f + r[3 * c + 2] * g
+            if np.linalg.norm(I) > 0: groups.setdefault((P.i, P.j), []).append((P.p, P.n, I, -v[c, 0]))
+        jo = {}
+        for jt in self.M.joints:
+            tot = np.zeros(6)
+            for c in jt.constraints:
+                r0 = next((self.M.row0[k] for k, x in enumerate(self.M.constraints) if x is c), None)
+                if r0 is not None:
+                    for bi, blk in c.blocks(S, t):
+                        if bi == jt.j: tot -= blk.T @ L[r0:r0 + c.rows]
+            P = S.r[jt.j] + S.A[jt.j] @ jt.s_j; jo[jt.name] = (P, tot[:3], tot[3:] + cross(S.r[jt.j] - P, tot[:3]))
+        for (i, j), g in groups.items():
+            I = sum(x[2] for x in g); w = np.array([np.linalg.norm(x[2]) for x in g]); p = sum(a * x[0] for a, x in zip(w, g)) / w.sum()
+            self.impacts.append(dict(t=float(t), i=i, j=j, point=p, normal=g[int(np.argmax(w))][1], impulse=I,       # on j
+                                     moment=sum(cross(x[0] - p, x[2]) for x in g), speed=float(max(x[3] for x in g)), joints=jo))
+
+
+def simulate_rigid(model, shapes, laws, t_end, dt, h_max=2.5e-4, callback=None):
+    """Returns (Result, contacts, stepper). Frame.a, alpha, lam are means over the output interval centred on the frame.
+    contacts[k][(i, j)] = (force on j, point, moment about that point) for frame k. stepper.shared[k] = (joints, pairs) whose
+    loads are not determined by rigid body mechanics."""
+    st = RigidStepper(model, shapes, laws); M = model; res = Result(M, []); y = M.pack(); S = M.unpack(y)
+    res.initial_residual = float(np.max(np.abs(M._assemble(S, 0.0, False, False)[0]), initial=0.0))
+    S = M.unpack(M.project(y, 0.0))
+    for P in st.contacts(S):
+        if P.gap < -1e-5: raise ValueError(f"parts '{M.bodies[P.i].name}' and '{M.bodies[P.j].name}' already overlap by {-P.gap * 1e3:.3g} mm at the start. Rigid contact cannot start from an overlap.")
+    nf = int(round(t_end / dt)) + 1; sub = max(1, math.ceil(dt / 2 / h_max)); h0 = dt / 2 / sub
+    contacts = []; acc = None; st.shared = []
+    def fresh(): return dict(T=0.0, du=np.zeros(M.nd), L=np.zeros(M.m), F={})
+    def rec(h, du, L, pts, r, R):
+        acc["T"] += h; acc["du"] += du; acc["L"] += L
+        for c, P in enumerate(pts):
+            if r[3 * c] <= 0: continue
+            f, g = perpendicular_pair(P.n); I = r[3 * c] * P.n + r[3 * c + 1] * f + r[3 * c + 2] * g
+            a = acc["F"].setdefault((P.i, P.j), [np.zeros(3), np.zeros(3), np.zeros(3), 0.0]); w = np.linalg.norm(I)
+            p = P.p - R[P.j if P.j in M.col else P.i]                         # relative to the moving part, so its travel does not smear the mean
+            a[0] += I; a[1] += cross(p, I); a[2] += w * p; a[3] += w
+    def close(k, S):
+        T = max(acc["T"], 1e-300); a = np.zeros((len(M.bodies), 3)); al = np.zeros_like(a)
+        for b in M.dyn_idx: c = M.col[b]; a[b], al[b] = acc["du"][c:c + 3] / T, acc["du"][c + 3:c + 6] / T
+        res.frames.append(Frame(k * dt, S, a, al, acc["L"] / T))
+        contacts.append({q: (x[0] / T, S.r[q[1] if q[1] in M.col else q[0]] + x[2] / x[3], (x[1] - cross(x[2] / x[3], x[0])) / T) for q, x in acc["F"].items() if x[3] > 0})
+    acc = fresh(); t = 0.0; snap = st.copy(S)
+    for k in range(nf):                                                     # half interval before and after each frame
+        halves = [1] if k == 0 else [0, 1]
+        if k == nf - 1 and k > 0: halves = [0]
+        for half in halves:
+            end = k * dt + (dt / 2 if half else 0.0); n0 = 0
+            while end - t > 1e-9 * dt:
+                adv = st.step(S, t, min(h0, end - t), rec); t += adv; n0 = n0 + 1 if adv == 0 else 0
+                if n0 > 50: 
+                    near = sorted({f"{M.bodies[P.i].name} and {M.bodies[P.j].name}" for P in st.contacts(S) if P.gap < 1e-5})
+                    raise RuntimeError(f"the parts jam at t = {t:.4f} s: rigid parts cannot move on without overlapping ({'; '.join(near)}). Check clearances and motors.")
+            t = end
+            if half == 0 or k == 0:
+                snap = st.copy(S) if half == 0 else snap; pts, imp, J = st.last; ex = []
+                for c, P in enumerate(pts):
+                    x = imp[3 * c:3 * c + 3]
+                    if x[0] <= 0: continue
+                    stick = np.hypot(x[1], x[2]) < 0.999 * P.law["mu_s"] * x[0] and P.law["mu_s"] > 0
+                    ex.append(((P.i, P.j), J[3 * c:3 * c + 3] if stick else (x @ J[3 * c:3 * c + 3])[None]))
+                st.shared.append(M.shared_load(snap, k * dt, ex))
+        close(k, snap); acc = fresh()
+        if callback is not None and callback(k * dt, t_end): res.cancelled = True; break
+    return res, contacts, st

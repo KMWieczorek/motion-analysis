@@ -12,7 +12,7 @@ for k in range(4):
     wheel = wheel.cut(cyl(LOCK + GAP, 40, D * math.cos(math.pi / 2 * k), D * math.sin(math.pi / 2 * k), -20))
 wheel = wheel.cut(cyl(4, 40, 0, 0, -20))
 # crank at the origin, pin at 180 deg (away from the wheel, which sits at x = D)
-lock = cyl(LOCK, 8).cut(cyl(A + 1.0, 40, -D, 0, -20))
+lock = cyl(LOCK, 8).cut(cyl(A + 3.4, 40, -D, 0, -20))      # horns 45 deg from the pin: clear of the wheel tips while indexing
 crank = lock.union(cq.Workplane("XY", origin=(-A / 2, 0, -8)).box(A + 16, 16, 6, centered=(True, True, False)))
 crank = crank.union(cyl(8, 10, 0, 0, -8)).union(cyl(PIN, 16, -A, 0, -8)).cut(cyl(4, 40, 0, 0, -20))
 base = cq.Workplane("XY", origin=(D / 2, 0, -20)).box(200, 120, 8, centered=(True, True, False))
