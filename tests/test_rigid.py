@@ -77,3 +77,14 @@ def test_loads_not_fixed_by_rigid_mechanics_are_marked():
     sc.joints = [JointDef(n, "revolute", "ground", "door", [0, 0, z], [0, 0, 1]) for n, z in (("top", .04), ("bottom", -.04))]
     assert set(NativeEngine().run(sc, 0.02, 0.01).shared) == {"top", "bottom"}
     sc.joints = sc.joints[:1]; assert not NativeEngine().run(sc, 0.02, 0.01).shared
+
+
+def test_joint_loads_of_a_fast_overhung_rotor_are_averaged_in_fixed_directions():
+    """Rotor 0.1 m outside its hinge, 30 rad/s (0.6 rad per output step): the hinge carries W and the bending moment 0.1 W, constant in space."""
+    from motion.scene import GROUND, MotorDef, PartDef
+    sc = Scene(); sc.parts = [PartDef("d", 1000, False, 3.0, [0, 0, 0.1], np.diag([0.01] * 3).tolist())]
+    for k in (0, 1): b = trimesh.creation.box((.1, .1, .1)); b.apply_translation([50 + k, 50, 50]); TC.add_part(sc, f"far{k}", b, 1000, fixed=k == 0)
+    sc.joints = [JointDef("j", "revolute", GROUND, "d", [0, 0, 0], [0, 0, 1], MotorDef("constant", {"speed": 30.0})), JointDef("hold", "fixed", "far0", "far1", [50, 50, 50])]
+    sc.forces = [gravity(0, -g0, 0), rigid(["far0", "far1"])]; res = NativeEngine().run(sc, 0.4, 0.02); W = 3 * g0
+    assert np.allclose(res.joint_force[:, 0], [0, W, 0], atol=1e-6) and np.allclose(res.joint_moment[:, 0], [-0.1 * W, 0, 0], atol=1e-6)
+    assert all(max(x) < 1e-6 for x in balance(res, sc).values())

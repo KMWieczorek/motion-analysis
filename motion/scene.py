@@ -81,6 +81,7 @@ class JointDef:
     axis2: list | None = None           # universal: shaft B; perpendicular: axis on part B
     lead: float = 0.0                   # screw: advance per turn (m), positive = right-hand thread
     bushing: dict | None = None         # kt, ct, kr, cr: flexible joint
+    friction: dict | None = None        # mu and the dimensions in friction.FIELDS (m)
 
 
 @dataclass

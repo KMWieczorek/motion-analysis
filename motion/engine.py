@@ -12,6 +12,7 @@ import numpy as np
 from .core import Model, Gravity, SpringDamper, AppliedForce, quat_to_mat, quat_from_mat
 from .loads import part_loads
 from .rigid import simulate_rigid
+from .friction import JointFriction
 from .events import EventRunner, Switched
 from .functions import corners
 from .scene import force_function, Scene, GROUND, MOTOR_JOINTS
@@ -52,6 +53,7 @@ class RunResult:
     contact_point: dict = field(default_factory=dict)    # 'A | B' -> (T,3) where that force acts (load centre)
     contact_moment: dict = field(default_factory=dict)   # 'A | B' -> (T,3) moment on A about that point
     friction_force: dict = field(default_factory=dict)   # 'A | B' -> (T,3) friction part of the contact force on A
+    friction_moment: dict = field(default_factory=dict)  # joint name -> (T,3) friction moment on part b about the joint point; friction_force has joints too
     impacts: list = field(default_factory=list)          # rigid contact: dict(t, a, b, point, normal, impulse (on b, N s), moment, speed, joints)
     shared: dict = field(default_factory=dict)           # joint name or 'A | B' -> (T,) True where rigid bodies do not determine the load
     averaged: bool = False                               # forces and accelerations are means over one output interval
@@ -129,6 +131,7 @@ class NativeEngine(Engine):
             else: jt = M.add_coupler(c.name, ja, jb, c.function())
             self.joint_map[c.name] = jt
         if not forces: return M
+        M.friction = [JointFriction(self.joint_map[j.name], j.friction) for j in scene.joints if j.friction and j.friction.get("mu", 0) > 0]
         self.gravity = (0.0, 0.0, 0.0)
         for f in scene.forces:
             p = f.params
@@ -208,6 +211,8 @@ class NativeEngine(Engine):
             res, hits, st = simulate_rigid(M, self.shapes, self.rigid, t_end, dt, h, progress, self.events)
         elif self.contacts:                     # stiff: implicit integrator, steps short enough not to miss a contact
             res = M.simulate_stiff(t_end, dt, callback=cb, events=self.events, step_limit=lambda S, a, al: min(c.max_step(S, a, al) for c in self.contacts))
+        elif M.friction and not flex:
+            res = M.simulate_stiff(t_end, dt, rtol=1e-7, atol=1e-10, atol_v=1e-8, jac_step=1e-7, callback=cb, events=self.events)
         elif flex:
             res = M.simulate_stiff(t_end, dt, rtol=1e-6, atol=1e-9, atol_v=1e-7, jac_step=1e-7, callback=cb, events=self.events)
         else:
@@ -239,6 +244,8 @@ class NativeEngine(Engine):
         out.joint_motion, out.joint_point = motion, pts
         out.coupling_effort = {c.name: res.coupling_effort(self.joint_map[c.name]) for c in scene.couplings}
         if self.events is not None: out.events = self.events.log; notes += list(dict.fromkeys(self.events.notes))
+        for jf in M.friction:
+            n = jf.jt.name; z = (np.zeros(3),) * 3; out.friction_force[n], out.friction_moment[n] = (np.array([f.friction.get(n, z)[k] for f in res.frames]) for k in (1, 2))
         out.motor_power = pw; out.reflected, out.notes = refl, notes; out.redundancy = rep
         def add(pair, F, P, Mo, Fr):
             key = f"{names[pair[0]]} | {names[pair[1]]}"
@@ -259,6 +266,8 @@ class NativeEngine(Engine):
         nb = [names[b.index] for b in M.bodies]; sh = st.shared if st is not None else [M.shared_load(res.frames[0].S)] * T
         for k, (js, ps) in enumerate(sh[:T]):
             for key in js + [f"{nb[a]} | {nb[b]}" for a, b in ps]: out.shared.setdefault(key, np.zeros(T, bool))[k] = True
+        bad = [jf.jt.name for jf in M.friction if jf.jt.name in rep or jf.jt.name in out.shared]
+        if bad: out.notes.append("friction in " + ", ".join(f"'{b}'" for b in bad) + ": rigid parts do not determine how the load is shared between these joints, so this friction is not reliable. Use bushings or remove redundant joints.")
         out.loads = part_loads(M, res, scene, self.joint_map, out)
         if res.cancelled: out.warnings.append("Calculation cancelled; results end early.")
         if res.initial_residual > 1e-4:

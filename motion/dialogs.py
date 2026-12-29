@@ -9,6 +9,7 @@ from PySide6.QtCore import QTimer, Signal
 from PySide6 import QtCore, QtWidgets as W
 
 from .events import SHAPES
+from .friction import FIELDS, JointFriction
 from .functions import SEGMENTS
 from .interference import Checker
 from .scene import EventDef, JointDef, MotorDef, ForceDef, CouplingDef, GROUND, JOINT_KINDS, MOTOR_JOINTS, COUPLING_KINDS, BUSHING, MOTOR_KINDS, QUANTITIES, FORCE_PROFILES, force_function
@@ -60,6 +61,28 @@ class BushingBox(W.QGroupBox):
         for k, (w, s) in self.u.items(): w.setValue(v[k] / s)
 
     def get(self): return {k: w.value() * s for k, (w, s) in self.u.items()}
+
+
+class FrictionBox(W.QGroupBox):
+    """Friction of a joint; the dimensions depend on the joint type (friction.FIELDS)."""
+    LABEL = {"radius": {"revolute": "Pin radius", "cylindrical": "Pin radius", "spherical": "Ball radius", "planar": "Face radius (turning on the spot)"},
+             "length": {"revolute": "Bearing length", "cylindrical": "Bearing length", "prismatic": "Guide length"}, "thrust_radius": {"revolute": "Radius of the axial face"}, "width": {"prismatic": "Guide width"}}
+
+    def __init__(self, vals=None):
+        super().__init__("Friction in this joint"); self.setCheckable(True); self.f = W.QFormLayout(self); v = vals or {}
+        self.mu = _spin(0, 10, v.get("mu", 0.1)); self.mu.setObjectName("fric_mu"); self.f.addRow("Friction coefficient", self.mu)
+        self.w = {k: _spin(0, 1e6, v.get(k, d) * 1e3, suffix=" mm") for k, d in (("radius", 0.005), ("length", 0.02), ("thrust_radius", v.get("radius", 0.005)), ("width", 0.02))}
+        for k, w in self.w.items(): w.setObjectName("fric_" + k); self.f.addRow(k, w)
+        n = W.QLabel("The bearing or guide is centred on the joint point. 0.1 and the dimensions are placeholders: enter your own."); n.setWordWrap(True); self.f.addRow(n); self.setChecked(bool(vals))
+
+    def show_for(self, kind):
+        on = kind in FIELDS; self.setVisible(on)
+        for k, w in self.w.items():
+            self.f.setRowVisible(w, on and k in FIELDS[kind])
+            if on and k in FIELDS[kind]: self.f.labelForField(w).setText(self.LABEL[k][kind])
+        for w in self.findChildren(W.QWidget): w.setEnabled(self.isChecked())
+
+    def get(self, kind): return {"mu": self.mu.value(), **{k: self.w[k].value() * 1e-3 for k in FIELDS[kind]}} if self.isChecked() and kind in FIELDS else None
 
 
 class BushingDialog(W.QDialog):
@@ -170,7 +193,9 @@ class JointDialog(W.QDialog):
         lw = W.QLabel("Values are"); ml.addRow(lw, self.quant); self._mrows.append((("segments", "data", "expression"), lw, self.quant))
         for ks, lab, w in self.prof.rows: ml.addRow(lab, w)
         self.err = W.QLabel(); self.err.setWordWrap(True); self.err.setObjectName("joint_error"); self.err.setStyleSheet("color:#ff8a80")
-        f.addRow(self.mbox); f.addRow(self.bush); f.addRow(self.err); self.bush.toggled.connect(self._refresh)
+        self.fric = FrictionBox(joint.friction if joint else None); self.fric.setObjectName("friction_group"); self.fric.toggled.connect(self._refresh)
+        for w in (self.fric.mu, *self.fric.w.values()): w.valueChanged.connect(lambda _: self.err.clear())
+        f.addRow(self.mbox); f.addRow(self.bush); f.addRow(self.fric); f.addRow(self.err); self.bush.toggled.connect(self._refresh)
         bb = W.QDialogButtonBox(W.QDialogButtonBox.Ok | W.QDialogButtonBox.Cancel); bb.accepted.connect(self._ok); bb.rejected.connect(self.reject)
         f.addRow(bb)
         self.prof.seg.changed.connect(self.err.clear)
@@ -190,6 +215,7 @@ class JointDialog(W.QDialog):
         for w in (self.axis2, self.axis2_l): w.setVisible(kd in ("universal", "perpendicular"))
         for w in (self.lead, self.lead_l): w.setVisible(kd == "screw")
         for w in self.bush.findChildren(W.QWidget): w.setVisible(self.bush.isChecked())
+        self.fric.show_for(kd)
         self.mbox.setEnabled(can)
         if not can: self.mbox.setChecked(False)
         k = self.mkind.currentText()
@@ -208,7 +234,9 @@ class JointDialog(W.QDialog):
         try:
             m = self.result().motor
             if m: m.function().value(0.0)
-        except Exception as ex: self.err.setText(f"Motor not usable: {ex}"); return
+            j = self.result()
+            if j.friction: JointFriction(j, j.friction)
+        except Exception as ex: self.err.setText(f"Not usable: {ex}"); return
         self.accept()
 
     def _pick(self):
@@ -248,7 +276,7 @@ class JointDialog(W.QDialog):
         return JointDef(self.name.text().strip() or "Joint", self.kind.currentText(), self.a.currentText(), self.b.currentText(),
                         (np.array(self.point.get()) * 1e-3).tolist(), (ax / np.linalg.norm(ax)).tolist() if np.linalg.norm(ax) else [0, 0, 1], motor,
                         self.axis2.get() if self.kind.currentText() in ("universal", "perpendicular") else None,
-                        self.lead.value() * 1e-3 if self.kind.currentText() == "screw" else 0.0, self.bush.get() if self.bush.isChecked() else None)
+                        self.lead.value() * 1e-3 if self.kind.currentText() == "screw" else 0.0, self.bush.get() if self.bush.isChecked() else None, self.fric.get(self.kind.currentText()))
 
 
 class CouplingDialog(W.QDialog):

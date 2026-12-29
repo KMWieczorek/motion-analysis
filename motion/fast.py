@@ -86,12 +86,13 @@ def independent_rows(G, tol):
 
 
 @njit(**J)
-def solve(mass, inertia, idx, A, w, F, T, G, acc, tol):
-    """Accelerations and multipliers from M a + G^T lam = f, G a = acc, using the independent rows of G."""
-    nd = 6 * len(idx); keep = independent_rows(G, tol); k = len(keep); K = np.zeros((nd + k, nd + k)); y = np.zeros(nd + k)
+def solve(mass, inertia, idx, A, w, F, T, G, acc, tol, Q):
+    """Accelerations and multipliers from M a + G^T lam = f, G a = acc, using the independent rows of G. Column 0; the further
+    columns are the answers to the extra loads Q (nd x n) alone."""
+    nd = 6 * len(idx); keep = independent_rows(G, tol); k = len(keep); K = np.zeros((nd + k, nd + k)); y = np.zeros((nd + k, 1 + Q.shape[1])); y[:nd, 1:] = Q
     for n in range(len(idx)):
         b = idx[n]; c = 6 * n; I = A[b] @ (inertia[b] @ A[b].T); g = cr(w[b], mv(I, w[b]))
-        for q in range(3): K[c + q, c + q] = mass[b]; y[c + q] = F[b, q]; y[c + 3 + q] = T[b, q] - g[q]
+        for q in range(3): K[c + q, c + q] = mass[b]; y[c + q, 0] = F[b, q]; y[c + 3 + q, 0] = T[b, q] - g[q]
         K[c + 3:c + 6, c + 3:c + 6] = I
-    for a in range(k): K[:nd, nd + a] = G[keep[a]]; K[nd + a, :nd] = G[keep[a]]; y[nd + a] = acc[keep[a]]
+    for a in range(k): K[:nd, nd + a] = G[keep[a]]; K[nd + a, :nd] = G[keep[a]]; y[nd + a, 0] = acc[keep[a]]
     return np.linalg.solve(K, y), keep

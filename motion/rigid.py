@@ -19,6 +19,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from .core import Frame, GearMesh, Result, cross, perpendicular_pair, quat_from_rotvec, quat_mul, quat_to_mat
+from .friction import System, V_STICK, rise
 
 MARGIN = 2e-5           # m, search distance; contacts are held at zero gap, not at this distance
 TOUCH = 2e-7            # m, gap error accepted without correction
@@ -151,7 +152,7 @@ class RigidStepper:
 
     def __init__(self, model, shapes, laws):
         self.M, self.shapes, self.laws = model, shapes, laws
-        model._layout(); self.impacts = []; self.last = ([], np.zeros(0), None)
+        model._layout(); self.impacts = []; self.last = ([], np.zeros(0), None); self.fs = None; self.warm = {}
 
     # -- linear algebra in generalized velocities (6 per moving body)
     def setup(self, S, t):
@@ -162,7 +163,7 @@ class RigidStepper:
             b = M.bodies[bi]; c = M.col[bi]; Iw = S.A[bi] @ b.inertia @ S.A[bi].T
             Mi[c:c + 3, c:c + 3] = np.eye(3) / b.mass; Mi[c + 3:c + 6, c + 3:c + 6] = np.linalg.inv(Iw)
             fr[c:c + 3] = F[bi]; fr[c + 3:c + 6] = T[bi] - cross(S.w[bi], Iw @ S.w[bi])
-        phi, G, vel, _ = M._assemble(S, t, False, True)
+        phi, G, vel, _ = M._assemble(S, t, False, True); self.fs = System(M, S, t, G) if M.friction else None
         keep = M._independent_rows(G); self.Mi, self.fr, self.phi, self.G, self.vel, self.keep = Mi, fr, phi, G[keep], vel[keep], keep
         self.MG = Mi @ self.G.T; self.Ai = np.linalg.inv(self.G @ self.MG) if len(keep) else np.zeros((0, 0))
 
@@ -183,6 +184,26 @@ class RigidStepper:
             r = solve_contacts(J @ X, J @ ub, b, mu); ub = ub + X @ r; u_free = u_free + MJ @ r
         L = np.zeros(self.M.m); L[self.keep] = self.Ai @ (self.G @ u_free - vel)
         return ub, L, r
+
+    def solve_joints(self, u_free, vel, J, b, mu, h):
+        """solve() with friction in the joints: every sliding direction stands still unless that needs more than the friction limit.
+        Block Gauss-Seidel over the joints around the contact solve; also returns the friction forces of the groups."""
+        fs = self.fs; n = fs.n; key = tuple(x[0].jt.name for x in fs.items)
+        MJ = [self.Mi @ A.T for A in fs.J]; X = [m - self.MG @ (self.Ai @ (self.G @ m)) for m in MJ]
+        w = [np.linalg.norm(A @ x, 2) for A, x in zip(fs.J, X)]; free = [a > 1e-9 * np.linalg.norm(A @ m, 2) for a, A, m in zip(w, fs.J, MJ)]
+        p = self.warm.get(key) or [np.zeros(len(A)) for A in fs.J]; tol = None
+        for it in range(2000):
+            un, L, r = self.solve(u_free + sum(m @ q for m, q in zip(MJ, p)), vel, J, b, mu); lim = fs.bounds(L / h) * h; u = un.copy(); err = 0.0
+            for k in range(n):
+                s = fs.J[k] @ u
+                if free[k]: q = p[k] - s / w[k]; c = math.sqrt(q @ q); q = q if c <= lim[k] else q * (lim[k] / c)
+                else: v = math.sqrt(s @ s); q = -lim[k] * rise(v / V_STICK) / v * s if v > 0 else 0 * s        # speed set by a motor
+                d = q - p[k]; u = u + X[k] @ d; p[k] = q; err = max(err, np.abs(d).max())
+            top = max([np.abs(q).max() for q in p] + [0.0])
+            if err <= 1e-10 * (top + 1e-9 * h) or err < 1e-13 * h: self.warm[key] = p; return un, L, r, [q / h for q in p]
+            if not np.isfinite(top) or top > 1e12: break
+        names = ", ".join(sorted(set(key)))
+        raise RuntimeError(f"joint friction locks the mechanism or finds no steady solution ({names}). Reduce the coefficient, or make the bearing or guide longer.")
 
     # -- state helpers
     def vel_of(self, S): return np.concatenate([np.r_[S.v[b], S.w[b]] for b in self.M.dyn_idx])
@@ -229,14 +250,22 @@ class RigidStepper:
         self.setup(mid, t + h / 2)
         mu = np.array([P.law["mu_s"] if np.hypot(*v[c, 1:]) < P.law["v_slide"] else P.law["mu_d"] for c, P in enumerate(pts)])
         b = np.array([-2 * max(P.gap, 0) / h for P in pts])
-        un, L, r = self.solve(u + h * self.Mi @ self.fr, self.vel, J, b, mu)
+        jl = {}
+        if self.fs is not None and self.fs.n: un, L, r, f = self.solve_joints(u + h * self.Mi @ self.fr, self.vel, J, b, mu, h); jl = self.fs.loads(f)
+        else: un, L, r = self.solve(u + h * self.Mi @ self.fr, self.vel, J, b, mu)
         k = 0
         for c in M.constraints:                                             # tooth flank for the next step
             if isinstance(c, GearMesh): c.orient(L[k:k + 1])
             k += c.rows
+        C = M.compiled; ml = [np.zeros((0, 6))] * 2; rest = {}                    # joint impulses on the bodies, about their centres of mass
+        if C.all: _, Bi, Bj, _, _ = C.eval(mid, t + h / 2); x = L[:len(Bi), None]; ml = [-Bi * x, -Bj * x]
+        for c, r0 in C.rest: rest[id(c)] = [(bi, -blk.T @ L[r0:r0 + c.rows]) for bi, blk in c.blocks(mid, t + h / 2)]
+        for n, (P, f, mo) in jl.items():
+            jt = next(j for j in M.joints if j.name == n); rest[n] = [(bi, s * h * np.r_[f, mo + cross(P - mid.r[bi], f)]) for bi, s in ((jt.j, 1.0), (jt.i, -1.0))]
+        self.on_bodies = (*ml, rest)
         mid0 = mid.r.copy(); S.r, S.q, S.A, S.aux = mid.r, mid.q, mid.A, mid.aux; self.set_vel(S, un); self.drift(S, h / 2)
         self.correct(S, t + h, pts, J)
-        self.last = (pts, r, J); rec(h, (un - u), L, pts, r, mid0)
+        self.last = (pts, r, J); rec(h, (un - u), L, pts, r, mid0, jl)
         return h
 
     def impact(self, S, t, pts, J, v, u):
@@ -272,9 +301,12 @@ def simulate_rigid(model, shapes, laws, t_end, dt, h_max=2.5e-4, callback=None, 
     for P in st.contacts(S):
         if P.gap < -1e-5: raise ValueError(f"parts '{M.bodies[P.i].name}' and '{M.bodies[P.j].name}' already overlap by {-P.gap * 1e3:.3g} mm at the start. Rigid contact cannot start from an overlap.")
     nf = int(round(t_end / dt)) + 1; sub = max(1, math.ceil(dt / 2 / h_max)); h0 = dt / 2 / sub
-    contacts = []; acc = None; st.shared = []
-    def fresh(): return dict(T=0.0, du=np.zeros(M.nd), L=np.zeros(M.m), F={})
-    def rec(h, du, L, pts, r, R):
+    contacts = []; acc = None; st.shared = []; names = {j.name: j for j in M.joints}
+    def fresh(): return dict(T=0.0, du=np.zeros(M.nd), L=np.zeros(M.m), F={}, J={}, B=None, R={})
+    def rec(h, du, L, pts, r, R, jl):
+        for n, (P, f, mo) in jl.items(): x = acc["J"].setdefault(n, [np.zeros(3), np.zeros(3)]); x[0] += h * f; x[1] += h * mo
+        Bi, Bj, rest = st.on_bodies; acc["B"] = [Bi, Bj] if acc["B"] is None else [acc["B"][0] + Bi, acc["B"][1] + Bj]
+        for key, l in rest.items(): old = acc["R"].get(key); acc["R"][key] = l if old is None else [(b, f + g) for (b, f), (_, g) in zip(old, l)]
         acc["T"] += h; acc["du"] += du; acc["L"] += L
         for c, P in enumerate(pts):
             if r[3 * c] <= 0: continue
@@ -285,7 +317,10 @@ def simulate_rigid(model, shapes, laws, t_end, dt, h_max=2.5e-4, callback=None, 
     def close(k, S):
         T = max(acc["T"], 1e-300); a = np.zeros((len(M.bodies), 3)); al = np.zeros_like(a)
         for b in M.dyn_idx: c = M.col[b]; a[b], al[b] = acc["du"][c:c + 3] / T, acc["du"][c + 3:c + 6] / T
-        res.frames.append(Frame(k * dt, S, a, al, acc["L"] / T, off))
+        mean = {key: [(b, f / T) for b, f in l] for key, l in acc["R"].items()}
+        for (c, r0), i, j in zip(M.compiled.all, M.compiled.i, M.compiled.j):
+            if acc["B"] is not None: mean[id(c)] = [(int(b), B[r0:r0 + c.rows].sum(axis=0) / T) for b, B in ((i, acc["B"][0]), (j, acc["B"][1]))]
+        res.frames.append(Frame(k * dt, S, a, al, acc["L"] / T, off, {n: (S.r[j.j] + S.A[j.j] @ j.s_j, acc["J"][n][0] / T, acc["J"][n][1] / T) for n, j in names.items() if n in acc["J"]}, mean))
         contacts.append({q: (x[0] / T, S.r[q[1] if q[1] in M.col else q[0]] + x[2] / x[3], (x[1] - cross(x[2] / x[3], x[0])) / T, x[4] / T) for q, x in acc["F"].items() if x[3] > 0})
     ev = events; stop = False
     if ev is not None: S = M.unpack(M.project(M._repack(ev.begin(S)), 0.0)); stop = ev.stopped is not None

@@ -212,7 +212,7 @@ class MainWindow(W.QMainWindow):
             it = W.QTreeWidgetItem(top, [f"{p.name}   {p.mass:.4g} kg" + ("   [fixed]" if p.fixed else "")]); it.setData(0, QtCore.Qt.UserRole, ("part", p.name))
         jt = W.QTreeWidgetItem(self.tree, [f"Joints ({len(sc.joints)})"])
         for j in sc.joints:
-            lab = f"{j.name}: {j.kind} {j.a} - {j.b}" + (f"  [motor: {j.motor.kind}]" if j.motor else "") + ("  [bushing]" if j.bushing else "")
+            lab = f"{j.name}: {j.kind} {j.a} - {j.b}" + (f"  [motor: {j.motor.kind}]" if j.motor else "") + ("  [bushing]" if j.bushing else "") + (f"  [friction {j.friction['mu']:g}]" if j.friction else "")
             it = W.QTreeWidgetItem(jt, [lab]); it.setData(0, QtCore.Qt.UserRole, ("joint", j.name))
         if sc.couplings:
             ct = W.QTreeWidgetItem(self.tree, [f"Gears, cams, couplings ({len(sc.couplings)})"])
@@ -245,12 +245,13 @@ class MainWindow(W.QMainWindow):
         if kind == "part": self.target.addItems([p.name for p in sc.parts])
         elif kind == "energy": self.target.addItems([ALL] + [p.name for p in sc.parts if not p.fixed])
         elif kind == "joint": self.target.addItems([j.name for j in sc.joints] + [c.name for c in sc.couplings if c.kind in ("gear", "rack")])
+        elif kind == "jointfric": self.target.addItems([j.name for j in sc.joints if j.friction])
         elif kind == "motion": self.target.addItems([j.name for j in sc.joints if j.kind in MOTOR_JOINTS])
         elif kind == "coupling": self.target.addItems([c.name for c in sc.couplings])
         elif kind == "motor": self.target.addItems([j.name for j in sc.joints if j.motor])
         elif kind == "contact" and self.project.result is not None:
             for k in self.project.result.contact_force: a, b = k.split(" | "); self.target.addItems([k, f"{b} | {a}"])
-        self.target.setEnabled(kind != "none"); self.comp.setEnabled(kind in ("part", "joint", "contact") and it != "Angle from 3 points"); self.pframe.setEnabled(kind == "joint")
+        self.target.setEnabled(kind != "none"); self.comp.setEnabled(kind in ("part", "joint", "contact", "jointfric") and it != "Angle from 3 points"); self.pframe.setEnabled(kind == "joint")
 
     def _plot_rows(self, *_):
         it = self.item.currentText(); r = uses_reference(it); ang = it == "Angle from 3 points"; pt = it in KINEMATIC[:3] and self.ref.currentText() != GROUND

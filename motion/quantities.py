@@ -42,6 +42,8 @@ CATALOG = {
         ("Motor force / torque", "motor", "N or N·m", 1.0),
         ("Contact force", "contact", "N", 1.0),
         ("Contact friction force", "contact", "N", 1.0),
+        ("Joint friction force", "jointfric", "N", 1.0),
+        ("Joint friction moment", "jointfric", "N·m", 1.0),
         ("Gear, rack or coupling load", "coupling", "N or N·m", 1.0),
     ],
     "Momentum / Energy / Power": [
@@ -149,6 +151,8 @@ def evaluate(res: RunResult, project, category: str, name: str, target: str, com
         if name == "Reaction force": y = res.joint_force[:, k] if frame == "world" else res.joint_force_local[:, k]
         else: y = res.joint_moment[:, k] if frame == "world" else res.joint_moment_local[:, k]
         return t, _comp(y, comp), f"{lab} [{target}] ({unit})"
+    if entry[1] == "jointfric":
+        return t, _comp((res.friction_force if name.endswith("force") else res.friction_moment)[target], comp), f"{lab} [{target}] ({unit})"
     if entry[1] == "contact":                               # target 'A | B': force on A from B
         a, b = target.split(" | ")
         src = res.friction_force if name == "Contact friction force" else res.contact_force

@@ -544,6 +544,7 @@ class Model:
         return jt
 
     flex = None
+    friction = ()               # JointFriction of every joint that has friction (motion/friction.py)
 
     def _state0(self):
         S = State(*(np.array([getattr(b, k) for b in self.bodies]) for k in "rqvw"))
@@ -700,6 +701,7 @@ class Model:
         self.row0, m = [], 0
         for c in self.constraints:
             self.row0.append(m); m += c.rows
+        self.row_at = {id(c): r for c, r in zip(self.constraints, self.row0)}
         self.m = m; self.compiled = Compiled(self.constraints, self.row0)
         self.colv = np.array([self.col.get(b.index, -1) for b in self.bodies], np.int64); self.idx = np.array(self.dyn_idx, np.int64)
         self.massv = np.array([float(b.mass) for b in self.bodies]); self.inert = np.array([np.asarray(b.inertia, float) for b in self.bodies])
@@ -829,7 +831,17 @@ class Model:
             for bi in self.dyn_idx:
                 c = self.col[bi]; u[c:c + 3] = S.v[bi]; u[c + 3:c + 6] = S.w[bi]
             acc = acc - 2 * stab * (G @ u - vel) - stab ** 2 * phi
-        sol, keep = fast.solve(self.massv, self.inert, self.idx, S.A, S.w, F, T, G, acc, 1e-7)
+        Q = np.zeros((nd, 0)); fs = None; self.last_friction = {}
+        if self.friction:
+            from .friction import System, fixed_point
+            fs = System(self, S, t, G); dirs = fs.directions(np.concatenate([np.r_[S.v[b], S.w[b]] for b in self.dyn_idx]))
+            if fs.n: Q = np.array([J.T @ d for J, d in zip(fs.J, dirs)]).T.copy()
+            else: fs = None
+        sol, keep = fast.solve(self.massv, self.inert, self.idx, S.A, S.w, F, T, G, acc, 1e-7, Q)
+        if fs is not None:
+            D = np.zeros((self.m, fs.n)); D[keep] = sol[nd:, 1:]; l0 = np.zeros(self.m); l0[keep] = sol[nd:, 0]; b = fixed_point(fs, l0, D)
+            self.last_friction = fs.loads([x * d for x, d in zip(b, dirs)]); sol = sol[:, 0] + sol[:, 1:] @ b
+        else: sol = sol[:, 0]
         lam = np.zeros(self.m); lam[keep] = sol[nd:]
         if not again and any([c.orient(lam[r0:r0 + 1]) for c, r0 in zip(self.constraints, self.row0) if isinstance(c, GearMesh)]):
             return self.dynamics(S, t, stab, True)                    # load on the other tooth flank
@@ -949,7 +961,7 @@ class Model:
         ts = np.arange(0.0, t_end + 0.5 * dt, dt)
         def frame(t, y):
             S = self.unpack(y); a, al, lam, _ = self.dynamics(S, t)
-            res.frames.append(Frame(t, S, a, al, lam, frozenset(self.off)))
+            res.frames.append(Frame(t, S, a, al, lam, frozenset(self.off), self.last_friction))
             res.cancelled = bool(callback is not None and callback(t, t_end))
             return res.cancelled
         ev = events
@@ -1004,6 +1016,12 @@ class Frame:
     alpha: np.ndarray
     lam: np.ndarray
     off: frozenset = frozenset()
+    friction: dict = field(default_factory=dict)      # joint name -> (point, force, moment about the point) on body j
+    mean: dict | None = None    # averaged runs: id(constraint) or joint name (friction) -> [(body, mean force and moment about its centre of mass)]
+
+    def acting(self, c, S, lam):
+        """Force and moment about the centre of mass on every body constraint c acts on."""
+        return self.mean.get(id(c), []) if self.mean is not None else [(b, -blk.T @ lam) for b, blk in c.blocks(S, self.t)]
 
 
 class Result:
@@ -1050,8 +1068,13 @@ class Result:
                 if id(c) in soft: lam = soft[id(c)]
                 else: r0 = m.row_of(c); lam = fr.lam[r0:r0 + c.rows]
                 if isinstance(c, GearMesh): c.orient(lam)
-                for bi, blk in c.blocks(fr.S, fr.t):
-                    f = -blk.T @ lam; F, T = out.setdefault(bi, (np.zeros((n, 3)), np.zeros((n, 3)))); F[k] += f[:3]; T[k] += f[3:]
+                for bi, f in fr.acting(c, fr.S, lam):
+                    F, T = out.setdefault(bi, (np.zeros((n, 3)), np.zeros((n, 3)))); F[k] += f[:3]; T[k] += f[3:]
+            if fr.mean is not None:
+                for bi, f in fr.mean.get(joint.name, []): F, T = out.setdefault(bi, (np.zeros((n, 3)), np.zeros((n, 3)))); F[k] += f[:3]; T[k] += f[3:]
+            elif joint.name in fr.friction:
+                P, f, mo = fr.friction[joint.name]
+                for bi, s in ((joint.j, 1.0), (joint.i, -1.0)): F, T = out.setdefault(bi, (np.zeros((n, 3)), np.zeros((n, 3)))); F[k] += s * f; T[k] += s * (mo + cross(P - fr.S.r[bi], f))
         return out
 
     def joint_reaction(self, joint: Joint, frame="world"):
@@ -1068,11 +1091,13 @@ class Result:
                     r0 = m.row0[m.constraints.index(c)]
                     lam = fr.lam[r0:r0 + c.rows]
                 if isinstance(c, GearMesh): c.orient(lam)
-                for bi, blk in c.blocks(fr.S, fr.t):
-                    if bi == joint.j:
-                        Ft += -blk[:, :3].T @ lam; Tt += -blk[:, 3:].T @ lam
+                for bi, f in fr.acting(c, fr.S, lam):
+                    if bi == joint.j: Ft += f[:3]; Tt += f[3:]
+            for bi, f in (fr.mean or {}).get(joint.name, []):
+                if bi == joint.j: Ft += f[:3]; Tt += f[3:]
             P = fr.S.r[joint.j] + fr.S.A[joint.j] @ joint.s_j      # joint point as carried by body j
             Tp = Tt + np.cross(fr.S.r[joint.j] - P, Ft)
+            if fr.mean is None and joint.name in fr.friction: _, x, y = fr.friction[joint.name]; Ft = Ft + x; Tp = Tp + y
             if joint.kind in ("gear", "rack"): Tp = np.zeros(3)        # the force acts at the pitch point
             if frame == "joint":
                 A = fr.S.A[joint.i]
