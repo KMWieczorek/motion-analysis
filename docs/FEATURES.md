@@ -112,6 +112,9 @@ Plot options: X, Y, Z components or magnitude; optional reference part and alter
 Sensors from results (max, min, average, RMS, value at time) with alert conditions (greater, less, between, ...).
 
 ## 9. Other analyses
+
+Built: "Export loads (FEA)" writes all loads of every part over time, format in LOADS_FORMAT.md. Reading it in the FEA app is not built.
+
 | Feature | Scope | Source |
 |---|---|---|
 | Interference detection over time between selected components | R+ | `t_detecting_interference_motion` |
@@ -119,8 +122,6 @@ Sensors from results (max, min, average, RMS, value at time) with alert conditio
 | Reflected load mass and inertia (motor sizing) | R | `c_reflected_load_*` |
 | Export to ADAMS (.adm plus geometry) | R+ | `t_exportingtoadams_motion` |
 | Load transfer to finite element stress analysis (stress, deformation, factor of safety; export of loads at a time to SOLIDWORKS Simulation) | X | `c_stress_analysis_motion`. Here: could export loads to the existing FEA app; flexible bodies are not rigid body dynamics |
-
-Built: "Export loads (FEA)" writes all loads of every part over time, format in LOADS_FORMAT.md. Reading it in the FEA app is not built.
 | Animation output (AVI, motion blur, camera, solar, exploded views, rotate model) | X | `c_Animation*`, `HIDD_SAVEANIMATION` |
 | Motion along a path via path mate | R+ | see section 3 |
 
