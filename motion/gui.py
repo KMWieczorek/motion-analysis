@@ -14,11 +14,11 @@ from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg, NavigationToolb
 from matplotlib.figure import Figure
 
 from .core import quat_to_mat
-from .dialogs import JointDialog, SpringDialog, ForceDialog, ContactDialog, GravityDialog, PartDialog
+from .dialogs import JointDialog, CouplingDialog, BushingDialog, SpringDialog, ForceDialog, ContactDialog, GravityDialog, PartDialog
 from .engine import NativeEngine, Engine
 from .project import Project
 from .quantities import CATALOG, COMPONENTS, evaluate
-from .scene import GROUND, ForceDef
+from .scene import GROUND, ForceDef, MOTOR_JOINTS
 
 DARK = """
 QWidget { background:#2b2d31; color:#e6e6e6; font-size:10pt; }
@@ -33,6 +33,7 @@ QDockWidget::title { background:#232528; padding:4px; }
 QGroupBox { border:1px solid #44474f; margin-top:8px; } QGroupBox::title { subcontrol-origin:margin; left:8px; }
 QStatusBar { background:#232528; }
 """
+FLEX = ("off", "redundant", "all")
 PALETTE = [(0.45, 0.62, 0.85), (0.9, 0.62, 0.3), (0.45, 0.75, 0.5), (0.8, 0.5, 0.7), (0.85, 0.8, 0.4), (0.5, 0.75, 0.8)]
 
 
@@ -84,6 +85,7 @@ class MainWindow(W.QMainWindow):
         self.a_save = self._act(tb, "Save study", self.save_project, "act_save_project")
         tb.addSeparator()
         self.a_joint = self._act(tb, "Add joint / motor", self.add_joint, "act_add_joint", "Mate between two parts, optionally driven by a motor")
+        self.a_coup = self._act(tb, "Add gear / cam", self.add_coupling, "act_add_coupling", "Gears, rack and pinion, motion ratio or cam between two joints")
         self.a_spring = self._act(tb, "Add spring / damper", self.add_spring, "act_add_spring")
         self.a_force = self._act(tb, "Add force / torque", self.add_force, "act_add_force")
         self.a_contact = self._act(tb, "Add contact", self.add_contact, "act_add_contact", "Let parts push on each other, with friction")
@@ -122,7 +124,10 @@ class MainWindow(W.QMainWindow):
         self.info = W.QLabel("No model"); self.info.setWordWrap(True); self.info.setObjectName("info_label")
         self.analysis = W.QLabel("Press 'Degrees of freedom' or Solve for the mobility report."); self.analysis.setWordWrap(True)
         self.analysis.setObjectName("analysis_label"); self.analysis.setTextFormat(QtCore.Qt.PlainText)
-        f.addRow("Duration", self.t_end); f.addRow("Output step", self.dt); f.addRow(self.info)
+        self.flex = W.QComboBox(); self.flex.setObjectName("flex_mode"); self.flex.addItems(["Rigid", "Bushings if redundant", "Bushings on all joints"])
+        self.flex.setToolTip("Rigid: a redundant joint shows zero reaction. Bushings make joints slightly flexible, so redundant joints share the load.")
+        fb = W.QPushButton("Bushing stiffness…"); fb.setObjectName("flex_edit"); fb.clicked.connect(self.edit_flex)
+        f.addRow("Duration", self.t_end); f.addRow("Output step", self.dt); f.addRow("Joints", self.flex); f.addRow(fb); f.addRow(self.info)
         d2 = W.QDockWidget("Study", self); d2.setWidget(sw); self.addDockWidget(QtCore.Qt.LeftDockWidgetArea, d2); self.study_dock = d2
         sa = W.QScrollArea(); sa.setWidgetResizable(True); sa.setWidget(self.analysis); self.analysis.setAlignment(QtCore.Qt.AlignTop); self.analysis.setMargin(6)
         d3 = W.QDockWidget("Analysis", self); d3.setWidget(sa); self.addDockWidget(QtCore.Qt.LeftDockWidgetArea, d3); self.analysis_dock = d3
@@ -183,7 +188,7 @@ class MainWindow(W.QMainWindow):
 
     def _update_actions(self):
         has = self.project is not None
-        for a in (self.a_save, self.a_joint, self.a_spring, self.a_force, self.a_contact, self.a_grav, self.a_dof, self.a_solve): a.setEnabled(has)
+        for a in (self.a_save, self.a_joint, self.a_coup, self.a_spring, self.a_force, self.a_contact, self.a_grav, self.a_dof, self.a_solve): a.setEnabled(has)
         res = has and self.project.result is not None
         for a in (self.a_play, self.a_vec, self.a_csv): a.setEnabled(res)
         self.slider.setEnabled(res)
@@ -197,8 +202,12 @@ class MainWindow(W.QMainWindow):
             it = W.QTreeWidgetItem(top, [f"{p.name}   {p.mass:.4g} kg" + ("   [fixed]" if p.fixed else "")]); it.setData(0, QtCore.Qt.UserRole, ("part", p.name))
         jt = W.QTreeWidgetItem(self.tree, [f"Joints ({len(sc.joints)})"])
         for j in sc.joints:
-            lab = f"{j.name}: {j.kind} {j.a} - {j.b}" + (f"  [motor: {j.motor.kind}]" if j.motor else "")
+            lab = f"{j.name}: {j.kind} {j.a} - {j.b}" + (f"  [motor: {j.motor.kind}]" if j.motor else "") + ("  [bushing]" if j.bushing else "")
             it = W.QTreeWidgetItem(jt, [lab]); it.setData(0, QtCore.Qt.UserRole, ("joint", j.name))
+        if sc.couplings:
+            ct = W.QTreeWidgetItem(self.tree, [f"Gears, cams, couplings ({len(sc.couplings)})"])
+            for c in sc.couplings:
+                it = W.QTreeWidgetItem(ct, [f"{c.name}: {c.kind} {c.joint_a} - {c.joint_b}"]); it.setData(0, QtCore.Qt.UserRole, ("coupling", c.name))
         ft = W.QTreeWidgetItem(self.tree, [f"Forces ({len(sc.forces)})"])
         for f in sc.forces:
             it = W.QTreeWidgetItem(ft, [f"{f.name} ({f.kind})"]); it.setData(0, QtCore.Qt.UserRole, ("force", f.name))
@@ -216,7 +225,9 @@ class MainWindow(W.QMainWindow):
         if not self.project: return
         sc = self.project.scene
         if kind == "part": self.target.addItems([p.name for p in sc.parts])
-        elif kind == "joint": self.target.addItems([j.name for j in sc.joints])
+        elif kind == "joint": self.target.addItems([j.name for j in sc.joints] + [c.name for c in sc.couplings if c.kind in ("gear", "rack")])
+        elif kind == "motion": self.target.addItems([j.name for j in sc.joints if j.kind in MOTOR_JOINTS])
+        elif kind == "coupling": self.target.addItems([c.name for c in sc.couplings])
         elif kind == "motor": self.target.addItems([j.name for j in sc.joints if j.motor])
         elif kind == "contact" and self.project.result is not None:
             for k in self.project.result.contact_force: a, b = k.split(" | "); self.target.addItems([k, f"{b} | {a}"])
@@ -236,7 +247,7 @@ class MainWindow(W.QMainWindow):
 
     def _set_project(self, pr):
         self.timer.stop(); self.project = pr
-        self.t_end.setValue(pr.scene.t_end); self.dt.setValue(pr.scene.dt)
+        self.t_end.setValue(pr.scene.t_end); self.dt.setValue(pr.scene.dt); self.flex.setCurrentIndex(FLEX.index(pr.scene.flex_mode))
         self._show_geometry(); self._refresh_tree(); self._update_actions(); self.clear_curves()
         self.slider.setRange(0, 0)
         self.statusBar().showMessage(f"{len(pr.scene.parts)} parts loaded", 5000)
@@ -266,6 +277,7 @@ class MainWindow(W.QMainWindow):
 
     def _read_study(self):
         self.project.scene.t_end, self.project.scene.dt = self.t_end.value(), self.dt.value()
+        self.project.scene.flex_mode = FLEX[self.flex.currentIndex()]
 
     # ------------------------------------------------------------------ picking
     def eventFilter(self, obj, ev):
@@ -357,8 +369,25 @@ class MainWindow(W.QMainWindow):
         if dlg.exec():
             j = dlg.result()
             if j.a == j.b: self._msg("A joint needs two different parts."); return
-            if j.name in [x.name for x in sc.joints]: self._msg("A joint with this name exists."); return
+            if self._taken(j.name): return
             sc.joints.append(j); self._refresh_tree()
+
+    def _taken(self, name, old=None):
+        sc = self.project.scene
+        if name != old and name in [x.name for x in sc.joints + sc.couplings]: self._msg("A joint or coupling with this name exists."); return True
+        return False
+
+    def add_coupling(self):
+        sc = self.project.scene
+        dlg = CouplingDialog(self, sc.joints, next_name=self._next("Coupling", sc.couplings))
+        if dlg.exec():
+            c = dlg.result()
+            if not self._taken(c.name): sc.couplings.append(c); self._refresh_tree()
+
+    def edit_flex(self):
+        if not self.project: return
+        dlg = BushingDialog(self, self.project.scene.flex)
+        if dlg.exec(): self.project.scene.flex = dlg.box.get()
 
     def add_spring(self):
         sc = self.project.scene
@@ -392,7 +421,20 @@ class MainWindow(W.QMainWindow):
         elif d[0] == "joint":
             k = next(i for i, j in enumerate(sc.joints) if j.name == d[1])
             dlg = JointDialog(self, self._names(), sc.joints[k], self.request_pick)
-            if dlg.exec(): sc.joints[k] = dlg.result(); self._refresh_tree()
+            if dlg.exec():
+                j = dlg.result()
+                if j.a == j.b: self._msg("A joint needs two different parts."); return
+                if self._taken(j.name, d[1]): return
+                for c in sc.couplings:                       # couplings follow a renamed joint
+                    if c.joint_a == d[1]: c.joint_a = j.name
+                    if c.joint_b == d[1]: c.joint_b = j.name
+                sc.joints[k] = j; self._refresh_tree()
+        elif d[0] == "coupling":
+            k = next(i for i, c in enumerate(sc.couplings) if c.name == d[1])
+            dlg = CouplingDialog(self, sc.joints, sc.couplings[k])
+            if dlg.exec():
+                c = dlg.result()
+                if not self._taken(c.name, d[1]): sc.couplings[k] = c; self._refresh_tree()
         elif d[0] == "force":
             k = next(i for i, f in enumerate(sc.forces) if f.name == d[1]); f = sc.forces[k]
             dlg = {"spring": lambda: SpringDialog(self, self._names(), f, self.request_pick), "applied": lambda: ForceDialog(self, self._names(), f),
@@ -410,7 +452,12 @@ class MainWindow(W.QMainWindow):
 
     def delete_item(self, d):
         sc = self.project.scene
-        if d[0] == "joint": sc.joints = [j for j in sc.joints if j.name != d[1]]
+        if d[0] == "joint":
+            sc.joints = [j for j in sc.joints if j.name != d[1]]
+            gone = [c.name for c in sc.couplings if d[1] in (c.joint_a, c.joint_b)]
+            sc.couplings = [c for c in sc.couplings if c.name not in gone]
+            if gone: self.statusBar().showMessage("Also removed: " + ", ".join(gone), 10000)
+        elif d[0] == "coupling": sc.couplings = [c for c in sc.couplings if c.name != d[1]]
         elif d[0] == "force": sc.forces = [f for f in sc.forces if f.name != d[1]]
         self._refresh_tree()
 
@@ -425,7 +472,7 @@ class MainWindow(W.QMainWindow):
         txt = f"Degrees of freedom (motors applied): {dof}\nRedundant constraint rows: {red}"
         if rep:
             txt += "\nZero reaction force/moment assigned in (redundant): " + ", ".join(f"{n} ({d} of {t} rows)" for n, (d, t) in rep.items())
-            txt += "\nWhich joint of a dependent set is blamed follows the order the joints were added. Reactions there are not reliable; remove the redundancy (hinge or primitive joints, bushings) for trustworthy forces."
+            txt += "\nWhich joint of a dependent set is blamed follows the order the joints were added. Reactions there are not reliable; remove the redundancy (joints that lock less, such as inline or spherical) or choose bushings under Study."
         self.analysis.setText(txt)
 
     # ------------------------------------------------------------------ solve
@@ -508,12 +555,8 @@ class MainWindow(W.QMainWindow):
         mx = max(float(np.linalg.norm(F, axis=2).max()), 1e-12)
         size = float(np.linalg.norm(self.plotter.bounds_size if hasattr(self.plotter, "bounds_size") else [1, 1, 1]))
         b = self.plotter.bounds; diag = float(np.linalg.norm([b[1] - b[0], b[3] - b[2], b[5] - b[4]]))
-        for jn, j in enumerate(self.project.scene.joints):
-            bi = res.body(j.b); sj = np.array(j.point)
-            A0 = quat_to_mat(res.q[0, bi]); s_loc = A0.T @ (sj - res.r[0, bi])
-            P = res.r[k, bi] + quat_to_mat(res.q[k, bi]) @ s_loc
-            f = F[k, jn]; n = np.linalg.norm(f)
-            name = f"rvec_{j.name}"
+        for jn, jname in enumerate(res.joint_names):
+            P = res.joint_point[k, jn]; f = F[k, jn]; n = np.linalg.norm(f); name = f"rvec_{jname}"
             if n < 1e-9 * mx: self.plotter.remove_actor(name); continue
             L = 0.25 * diag * n / mx
             arrow = pv.Arrow(start=P, direction=f / n, scale=L)

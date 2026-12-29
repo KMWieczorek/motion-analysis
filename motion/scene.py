@@ -6,10 +6,14 @@ from dataclasses import dataclass, field, asdict, replace
 
 import numpy as np
 
-from .functions import Linear, Harmonic, Data, Smoothstep, Expression, Constant, Function
+from .functions import Linear, Harmonic, Data, Smoothstep, Expression, Constant, Function, CamTable, CamRise
 
 GROUND = "ground"
-JOINT_KINDS = ("revolute", "prismatic", "cylindrical", "spherical", "fixed")
+JOINT_KINDS = ("revolute", "prismatic", "cylindrical", "spherical", "fixed", "universal", "screw", "planar",
+               "inplane", "inline", "parallel", "perpendicular")
+MOTOR_JOINTS = ("revolute", "prismatic", "cylindrical", "screw")          # rotation, except prismatic
+COUPLING_KINDS = ("gear", "rack", "ratio", "cam")
+BUSHING = {"kt": 1e7, "ct": 2e4, "kr": 1e4, "cr": 100.0}                   # N/m, N s/m, N m/rad, N m s/rad; own choice, not from a source
 MOTOR_KINDS = ("constant", "oscillating", "distance", "data", "expression")
 
 
@@ -51,6 +55,27 @@ class JointDef:
     point: list = field(default_factory=lambda: [0.0, 0.0, 0.0])
     axis: list = field(default_factory=lambda: [0.0, 0.0, 1.0])
     motor: MotorDef | None = None
+    axis2: list | None = None           # universal: shaft B; perpendicular: axis on part B
+    lead: float = 0.0                   # screw: advance per turn (m), positive = right-hand thread
+    bushing: dict | None = None         # kt, ct, kr, cr: flexible joint
+
+
+@dataclass
+class CouplingDef:
+    """Relation between the motions of two joints. joint_a drives, joint_b is driven (both ways transmit load).
+    gear: z1, z2, internal, pressure_angle (rad). rack: radius, pressure_angle, flip (joint_a pinion, joint_b rack).
+    ratio: ratio (SI: rad or m of b per rad or m of a). cam: table = [[deg, lift]...], or lift, rise, dwell, fall, start (rad, m)."""
+    name: str
+    kind: str
+    joint_a: str
+    joint_b: str
+    params: dict = field(default_factory=dict)
+
+    def function(self) -> Function:
+        p = self.params
+        if self.kind == "ratio": return Linear(p["ratio"])
+        if p.get("table"): return CamTable([r[0] for r in p["table"]], [r[1] for r in p["table"]])
+        return CamRise(p["lift"], p["rise"], p["dwell"], p["fall"], p.get("start", 0.0))
 
 
 @dataclass
@@ -72,8 +97,12 @@ class Scene:
     forces: list[ForceDef] = field(default_factory=list)
     t_end: float = 2.0
     dt: float = 0.01
+    couplings: list[CouplingDef] = field(default_factory=list)
+    flex_mode: str = "off"               # 'off', 'redundant' or 'all': which joints become bushings
+    flex: dict = field(default_factory=lambda: dict(BUSHING))
     collision: dict = field(default_factory=dict)   # part name -> {'v','f'} closed mesh, world axes at t0, origin at COM. Rebuilt from CAD, not saved.
 
+    def joint(self, name): return next(j for j in self.joints if j.name == name)
     def part(self, name): return next(p for p in self.parts if p.name == name)
 
     def to_json(self):
@@ -87,7 +116,8 @@ class Scene:
     @staticmethod
     def from_json(text):
         d = json.loads(text)
-        sc = Scene(d["step_path"], [PartDef(**p) for p in d["parts"]], [], [ForceDef(**f) for f in d["forces"]], d["t_end"], d["dt"])
+        sc = Scene(d["step_path"], [PartDef(**p) for p in d["parts"]], [], [ForceDef(**f) for f in d["forces"]], d["t_end"], d["dt"],
+                   [CouplingDef(**c) for c in d.get("couplings", [])], d.get("flex_mode", "off"), d.get("flex", dict(BUSHING)))
         for j in d["joints"]:
             m = j.pop("motor")
             sc.joints.append(JointDef(**j, motor=MotorDef(**m) if m else None))

@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 import numpy as np
 
 from .core import Model, Gravity, SpringDamper, AppliedForce, quat_to_mat, quat_from_mat
-from .scene import Scene, GROUND
+from .scene import Scene, GROUND, MOTOR_JOINTS
 
 
 @dataclass
@@ -40,6 +40,9 @@ class RunResult:
     gravity: tuple = (0.0, 0.0, 0.0)
     redundancy: dict = field(default_factory=dict)    # joint name -> (rows dropped, rows) : reaction set to zero
     contact_force: dict = field(default_factory=dict)  # 'A | B' -> (T,3) force on A from the contact pair, world axes
+    coupling_effort: dict = field(default_factory=dict)  # coupling name -> (T,) tooth force (gear, rack) or effort on the driven part
+    joint_motion: dict = field(default_factory=dict)  # joint name -> (T,) rad (revolute, cylindrical, screw) or m (prismatic) from the start pose
+    joint_point: np.ndarray | None = None  # (T,J,3) where each joint reaction acts
     motor_power: dict = field(default_factory=dict)   # joint name -> (T,) W, effort x relative rate
 
     def body(self, name): return self.body_names.index(name)
@@ -71,6 +74,13 @@ class NativeEngine(Engine):
     name = "native (Lagrange multiplier DAE)"
 
     def build_model(self, scene: Scene) -> Model:
+        soft = set()
+        if scene.flex_mode == "all": soft = {j.name for j in scene.joints}
+        elif scene.flex_mode == "redundant":
+            soft = set(self._build(scene, set(), False).redundancy_report()) & {j.name for j in scene.joints}
+        return self._build(scene, soft)
+
+    def _build(self, scene, soft, forces=True) -> Model:
         M = Model()
         for p in scene.parts:
             M.add_body(p.name, p.mass, np.array(p.inertia), r=p.com, v=p.initial_velocity,
@@ -80,15 +90,28 @@ class NativeEngine(Engine):
         for j in scene.joints:
             a, b = body(j.a), body(j.b)
             mo = j.motor.function() if j.motor else None
+            if mo is not None and j.kind not in MOTOR_JOINTS: raise ValueError(f"motor not supported on {j.kind} joints")
+            fx = j.bushing or (scene.flex if j.name in soft else None)
+            M.flex = (fx["kt"], fx["ct"], fx["kr"], fx["cr"]) if fx else None
             if j.kind == "revolute": jt = M.add_revolute(j.name, a, b, j.point, j.axis, motor=mo)
             elif j.kind == "prismatic": jt = M.add_prismatic(j.name, a, b, j.point, j.axis, motor=mo)
-            elif j.kind == "cylindrical": jt = M.add_cylindrical(j.name, a, b, j.point, j.axis)
+            elif j.kind == "cylindrical": jt = M.add_cylindrical(j.name, a, b, j.point, j.axis, motor=mo)
             elif j.kind == "spherical": jt = M.add_spherical(j.name, a, b, j.point)
             elif j.kind == "fixed": jt = M.add_fixed(j.name, a, b, j.point)
-            else: raise ValueError(j.kind)
-            if mo is not None and j.kind not in ("revolute", "prismatic"):
-                raise ValueError(f"motor not supported on {j.kind} joints")
+            elif j.kind == "universal": jt = M.add_universal(j.name, a, b, j.point, j.axis, j.axis2 or j.axis)
+            elif j.kind == "screw": jt = M.add_screw(j.name, a, b, j.point, j.axis, j.lead, motor=mo)
+            else: jt = M.add_primitive(j.name, j.kind, a, b, j.point, j.axis, j.axis2)
             self.joint_map[j.name] = jt
+        M.flex = None
+        for c in scene.couplings:
+            try: ja, jb = self.joint_map[c.joint_a], self.joint_map[c.joint_b]
+            except KeyError as ex: raise ValueError(f"coupling '{c.name}': joint {ex} does not exist")
+            p = c.params
+            if c.kind == "gear": jt = M.add_gear(c.name, ja, jb, p["z1"], p["z2"], p.get("internal", False), p.get("pressure_angle", 0.0))
+            elif c.kind == "rack": jt = M.add_rack(c.name, ja, jb, p["radius"], p.get("pressure_angle", 0.0), p.get("flip", False))
+            else: jt = M.add_coupler(c.name, ja, jb, c.function())
+            self.joint_map[c.name] = jt
+        if not forces: return M
         self.gravity = (0.0, 0.0, 0.0)
         for f in scene.forces:
             p = f.params
@@ -144,6 +167,8 @@ class NativeEngine(Engine):
             return progress(t, te) if progress else False
         if self.contacts:                       # stiff: implicit integrator, steps short enough not to miss a contact
             res = M.simulate_stiff(t_end, dt, callback=cb, step_limit=lambda S, a, al: min(c.max_step(S, a, al) for c in self.contacts))
+        elif any(j.flex for j in M.joints):
+            res = M.simulate_stiff(t_end, dt, rtol=1e-6, atol=1e-9, jac_step=1e-7, callback=cb)
         else:
             res = M.simulate(t_end, dt, callback=cb)
         T, N = len(res.frames), len(M.bodies)
@@ -151,29 +176,25 @@ class NativeEngine(Engine):
         v = np.array([f.S.v for f in res.frames]); w = np.array([f.S.w for f in res.frames])
         a = np.array([f.a for f in res.frames]); al = np.array([f.alpha for f in res.frames])
         names = [b.name for b in M.bodies]
-        jn = [j.name for j in scene.joints]
+        jn = [j.name for j in scene.joints] + [c.name for c in scene.couplings if c.kind in ("gear", "rack")]
         F = np.zeros((T, len(jn), 3)); Mo = np.zeros_like(F); Fl = np.zeros_like(F); Ml = np.zeros_like(F)
         eff = {}; pw = {}
-        for k, j in enumerate(scene.joints):
-            jt = self.joint_map[j.name]
+        pts = np.zeros_like(F); motion = {}
+        for k, name in enumerate(jn):
+            jt = self.joint_map[name]
+            if jt.kind in ("gear", "rack"): pts[:, k] = [jt.constraints[0].point(f.S) for f in res.frames]
+            else: pts[:, k] = res.position(jt.j, jt.s_j)
             F[:, k], Mo[:, k] = res.joint_reaction(jt)
-            Fl[:, k], Ml[:, k] = res.joint_reaction(jt, "joint")
-            if jt.driver is not None:
-                eff[j.name] = res.driver_effort(jt)
-                rate = []
-                for f in res.frames:
-                    h = f.S.A[jt.i] @ jt.axis_i
-                    if jt.kind == "revolute":
-                        rate.append((f.S.w[jt.j] - f.S.w[jt.i]) @ h)
-                    else:
-                        pj = lambda S: S.r[jt.j] + S.A[jt.j] @ jt.s_j
-                        vj = f.S.v[jt.j] + np.cross(f.S.w[jt.j], f.S.A[jt.j] @ jt.s_j)
-                        vi = f.S.v[jt.i] + np.cross(f.S.w[jt.i], f.S.A[jt.i] @ jt.s_i)
-                        rate.append((vj - vi) @ h)
-                pw[j.name] = eff[j.name] * np.array(rate)
+            Fl[:, k], Ml[:, k] = res.joint_reaction(jt, "joint") if jt.axis_i is not None else (F[:, k], Mo[:, k])
+            if jt.kind in MOTOR_JOINTS:
+                motion[name], rate = res.joint_motion(jt)
+                if jt.driver is not None:
+                    eff[name] = res.driver_effort(jt); pw[name] = eff[name] * rate
         out = RunResult(np.array([f.t for f in res.frames]), names, r, q, v, w, a, al, jn, F, Mo, Fl, Ml, eff,
                         res.kinetic_energy(), res.potential_energy(self.gravity), res.constraint_residual(),
                         dof, red, res.initial_residual, r[0].copy() if T else None, self.name, [], self.gravity)
+        out.joint_motion, out.joint_point = motion, pts
+        out.coupling_effort = {c.name: res.coupling_effort(self.joint_map[c.name]) for c in scene.couplings}
         out.motor_power = pw; out.redundancy = rep
         for ci, cf in enumerate(self.contacts):
             for pair in cf.pairs:

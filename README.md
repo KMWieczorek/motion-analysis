@@ -8,5 +8,5 @@ Feature list with sources and scope: `docs/FEATURES.md`. Engine evaluation: `doc
 Workflow: Open STEP -> Add joint / motor (pick a hole or face in the 3D view for point and axis) -> optional spring, force, contact, gravity ->
 Degrees of freedom -> Solve -> slider / Play, Reaction vectors, Plots, Export CSV.
 
-Tests: `pytest tests` (solver against analytic answers) and `python tests/gui_flow.py`, `python tests/gui_contact.py` (real mouse and key events in a visible window; screenshots in `_shots/`).
+Tests: `pytest tests` (solver against analytic answers) and `python tests/gui_flow.py`, `python tests/gui_contact.py`, `python tests/gui_joints.py` (real mouse and key events in a visible window; screenshots in `_shots/`).
 The solver sits behind `motion.engine.Engine`, so another engine can replace it.

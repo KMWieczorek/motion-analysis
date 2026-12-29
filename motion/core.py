@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 import numpy as np
 from scipy.integrate import solve_ivp, BDF
 
-from .functions import Function, as_function, Constant
+from .functions import Function, as_function, Constant, Linear
 
 
 def cross(a, b):                             # np.cross is about 10 times slower for single vectors
@@ -109,6 +109,7 @@ class State:
     """Arrays over ALL bodies (fixed ones have v = w = 0)."""
     def __init__(self, r, q, v, w):
         self.r, self.q, self.v, self.w = r, q, v, w
+        self.aux = np.zeros(0)
         self.A = np.array([quat_to_mat(qi) for qi in q])
 
 
@@ -237,6 +238,127 @@ class RevoluteDriver(Constraint):
         return np.array([-g])
 
 
+# ---------------------------------------------------------------- joint coordinates and couplings
+def _unwrap(wrapped, near):
+    return near + (wrapped - near + np.pi) % (2 * np.pi) - np.pi
+
+
+class RotCoord:
+    """Angle of body j about the joint axis relative to body i, zero at the start pose. The number of turns comes from
+    S.aux[k], the integral of the angular rate, which the solver carries as an extra state."""
+    kind = "rot"
+
+    def __init__(self, i, h, f, g, j, fj): self.i, self.h, self.f, self.g, self.j, self.fj, self.k = i, h, f, g, j, fj, None
+
+    def value(self, S):
+        b = S.A[self.j] @ self.fj; A = S.A[self.i]
+        return _unwrap(np.arctan2(b @ (A @ self.g), b @ (A @ self.f)), S.aux[self.k])
+
+    def rate(self, S): return (S.A[self.i] @ self.h) @ (S.w[self.j] - S.w[self.i])
+
+    def jac(self, S):
+        h = S.A[self.i] @ self.h; z = np.zeros(3)
+        return [(self.i, np.r_[z, -h]), (self.j, np.r_[z, h])]
+
+    def quad(self, S):                              # d/dt(rate) without the acceleration terms
+        return cross(S.w[self.i], S.A[self.i] @ self.h) @ (S.w[self.j] - S.w[self.i])
+
+
+class TransCoord:
+    """Displacement of body j along the joint axis relative to body i, zero at the start pose."""
+    kind = "trans"
+
+    def __init__(self, i, h, si, j, sj): self.c = Dot2(i, h, si, j, sj); self.i, self.j, self.k, self.x0 = i, j, None, 0.0
+
+    def value(self, S): return float(self.c.phi(S, 0.0)[0]) - self.x0
+    def rate(self, S): return sum(b[0] @ np.r_[S.v[i], S.w[i]] for i, b in self.c.blocks(S, 0.0))
+    def jac(self, S): return [(i, b[0]) for i, b in self.c.blocks(S, 0.0)]
+    def quad(self, S): return -float(self.c.acc_rhs(S, 0.0)[0])
+
+
+class Coupler(Constraint):
+    """out = f(inp): ratio, screw and cam couplings between two joint coordinates. f is a Function of the input coordinate."""
+    rows = 1
+
+    def __init__(self, out, inp, f: Function): self.out, self.inp, self.f = out, inp, f
+
+    def phi(self, S, t): return np.array([self.out.value(S) - self.f.value(self.inp.value(S))])
+
+    def blocks(self, S, t):
+        s = self.f.d1(self.inp.value(S))
+        return [(i, b[None, :]) for i, b in self.out.jac(S)] + [(i, -s * b[None, :]) for i, b in self.inp.jac(S)]
+
+    def acc_rhs(self, S, t):
+        x = self.inp.value(S)
+        return np.array([-self.out.quad(S) + self.f.d1(x) * self.inp.quad(S) + self.f.d2(x) * self.inp.rate(S) ** 2])
+
+
+class MeshAngle:
+    """Angle of gear body b about h from the line e of its GearMesh."""
+    kind = "rot"
+
+    def __init__(self, mesh, b, ref): self.m, self.b, self.ref, self.k = mesh, b, ref, None
+
+    def value(self, S):
+        h, e, t, _ = self.m.geom(S)[:4]; q = S.A[self.b] @ self.ref
+        return _unwrap(np.arctan2(q @ t, q @ e), S.aux[self.k])
+
+    def rate(self, S):
+        h, e, t, ed = self.m.geom(S)[:4]
+        return S.w[self.b] @ h - ed @ t
+
+
+class GearMesh(Constraint):
+    """No slip at the pitch point P of gear 1 and gear 2 (or a rack). The multiplier is the tangential tooth force, applied
+    at P together with the separating force |Ft| tan(pressure angle), so the pivots carry the real tooth load.
+    P = c1 + a1 e, and for a gear also c2 + a2 e; c1, c2 are the centres and e the unit vector from c1 to c2.
+    For a rack e is fixed on the rack and points from the pinion centre to the rack."""
+    rows = 1
+
+    def __init__(self, b1, h1, s1, a1, b2, s2, a2, sep, tan_pa, e_rack=None):
+        self.b1, self.h1, self.s1, self.a1, self.b2, self.s2, self.a2 = b1, h1, s1, a1, b2, s2, a2
+        self.sep, self.tp, self.er, self.sg, self.x0 = sep, tan_pa, e_rack, 1.0, 0.0
+        self.ang = []
+
+    def orient(self, lam):
+        """Choose the tooth flank from the load direction; True if it changed."""
+        sg = -self.sep if lam[0] > 0 else self.sep
+        ch = sg != self.sg and self.tp > 0 and abs(lam[0]) > 0; self.sg = sg if ch else self.sg
+        return ch
+
+    def geom(self, S):
+        A1, A2 = S.A[self.b1], S.A[self.b2]; w1, w2 = S.w[self.b1], S.w[self.b2]
+        h = A1 @ self.h1; s1, s2 = A1 @ self.s1, A2 @ self.s2
+        v1, v2 = S.v[self.b1] + cross(w1, s1), S.v[self.b2] + cross(w2, s2)
+        if self.er is None:
+            d = S.r[self.b2] + s2 - S.r[self.b1] - s1; C = np.linalg.norm(d); e = d / C
+            dd = v2 - v1; ed = (dd - (dd @ e) * e) / C
+            p2 = s2 + self.a2 * e; p2d = cross(w2, s2) + self.a2 * ed
+        else:
+            e = A2 @ self.er; ed = cross(w2, e)
+            p2 = S.r[self.b1] + s1 + self.a1 * e - S.r[self.b2]; p2d = v1 + self.a1 * ed - S.v[self.b2]
+        p1 = s1 + self.a1 * e; p1d = cross(w1, s1) + self.a1 * ed
+        return h, e, cross(h, e), ed, p1, p1d, p2, p2d
+
+    def point(self, S): return S.r[self.b1] + self.geom(S)[4]
+
+    def phi(self, S, t):
+        x = -self.a1 * self.ang[0].value(S)
+        if self.er is None: x += self.a2 * self.ang[1].value(S)
+        else: x += self.geom(S)[2] @ (S.r[self.b2] + S.A[self.b2] @ self.s2 - S.r[self.b1] - S.A[self.b1] @ self.s1)
+        return np.array([x - self.x0])
+
+    def blocks(self, S, t):
+        h, e, tn, ed, p1, _, p2, _ = self.geom(S); u = tn + self.sg * self.tp * e
+        return [(self.b1, np.r_[-u, -cross(p1, u)][None, :]), (self.b2, np.r_[u, cross(p2, u)][None, :])]
+
+    def acc_rhs(self, S, t):
+        h, e, tn, ed, p1, p1d, p2, p2d = self.geom(S); w1, w2 = S.w[self.b1], S.w[self.b2]
+        k = self.sg * self.tp; u = tn + k * e; ud = cross(cross(w1, h), e) + cross(h, ed) + k * ed
+        slip = S.v[self.b2] + cross(w2, p2) - S.v[self.b1] - cross(w1, p1)
+        return np.array([-(ud @ slip + u @ (cross(w2, p2d) - cross(w1, p1d)))])
+
+
 # ---------------------------------------------------------------- joints (groups of constraints)
 @dataclass
 class Joint:
@@ -251,6 +373,7 @@ class Joint:
     driver: Constraint | None = None   # motor / actuator constraint, if any
     f_i: np.ndarray | None = None
     g_i: np.ndarray | None = None
+    flex: object = None                # FlexibleJoint when the joint is a bushing
 
 
 # ---------------------------------------------------------------- forces
@@ -290,6 +413,29 @@ class SpringDamper(Force):
         f = -(fs + fd) * n                       # force on j
         F[self.j] += f; T[self.j] += cross(b, f)
         F[self.i] -= f; T[self.i] -= cross(a, f)
+
+
+class FlexibleJoint(Force):
+    """Bushing: the conditions of a joint act as spring-dampers instead of rigid constraints. Force on the bodies
+    = -G^T (k (phi - phi0) + c dphi/dt), so each locked direction gets its own stiffness and free directions stay free."""
+
+    def __init__(self, constraints, kt, ct, kr, cr):
+        self.cs = constraints
+        self.k = [kr if isinstance(c, Dot1) else kt for c in constraints]
+        self.c = [cr if isinstance(c, Dot1) else ct for c in constraints]
+        self.phi0 = [np.zeros(c.rows) for c in constraints]       # as assembled: no preload
+
+    def lam(self, S, t):
+        out = []
+        for c, k, d, p0 in zip(self.cs, self.k, self.c, self.phi0):
+            vel = sum(b @ np.r_[S.v[i], S.w[i]] for i, b in c.blocks(S, t))
+            out.append(k * (c.phi(S, t) - p0) + d * vel)
+        return out
+
+    def apply(self, S, t, F, T, model):
+        for c, l in zip(self.cs, self.lam(S, t)):
+            for i, b in c.blocks(S, t):
+                f = -b.T @ l; F[i] += f[:3]; T[i] += f[3:]
 
 
 class TorsionalSpringDamper(Force):
@@ -333,6 +479,7 @@ class Model:
         self.constraints: list[Constraint] = []
         self.joints: list[Joint] = []
         self.forces: list[Force] = []
+        self.coords: list = []                     # coordinates that carry a turn count (extra solver states)
         self.ground = self.add_body("ground", fixed=True)
 
     # -- construction
@@ -356,9 +503,82 @@ class Model:
         return si, sj, bi.local_vec(h), bi.local_vec(f), bi.local_vec(g), bj.local_vec(h), bj.local_vec(f), bj.local_vec(g)
 
     def _add_joint(self, jt):
+        """self.flex = (kt, ct, kr, cr) makes the joints added next flexible; motors stay rigid."""
         self.joints.append(jt)
-        self.constraints.extend(jt.constraints)
+        if self.flex and jt.kind not in ("gear", "rack", "coupler"):
+            soft = [c for c in jt.constraints if c is not jt.driver and not isinstance(c, Coupler)]
+            jt.flex = self.add_force(FlexibleJoint(soft, *self.flex))
+            S = self._state0(); jt.flex.phi0 = [c.phi(S, 0.0) for c in soft]
+            self.constraints.extend(c for c in jt.constraints if c not in soft)
+        else:
+            self.constraints.extend(jt.constraints)
         return jt
+
+    flex = None
+
+    def _state0(self):
+        S = State(*(np.array([getattr(b, k) for b in self.bodies]) for k in "rqvw"))
+        S.aux = np.zeros(len(self.coords)); return S
+
+    def _coord(self, c):
+        if c.kind == "rot": c.k = len(self.coords); self.coords.append(c)
+        else: c.x0 = c.value(self._state0())
+        return c
+
+    def rot_coord(self, jt):
+        bi, bj = self.bodies[jt.i], self.bodies[jt.j]
+        return self._coord(RotCoord(jt.i, jt.axis_i, jt.f_i, jt.g_i, jt.j, bj.local_vec(bi.A @ jt.f_i)))
+
+    def trans_coord(self, jt): return self._coord(TransCoord(jt.i, jt.axis_i, jt.s_i, jt.j, jt.s_j))
+
+    def joint_coord(self, jt):
+        if jt.kind in ("revolute", "screw"): return self.rot_coord(jt)
+        if jt.kind == "prismatic": return self.trans_coord(jt)
+        raise ValueError(f"joint '{jt.name}' ({jt.kind}) has no single motion to couple; use a revolute, screw or prismatic joint")
+
+    def add_coupler(self, name, inp: Joint, out: Joint, f: Function):
+        """Motion of `out` = f(motion of `inp`), both zero at the start pose (rad or m). Only force along, or torque about,
+        the joint axes is transmitted."""
+        c = Coupler(self.joint_coord(out), self.joint_coord(inp), f)
+        return self._add_joint(Joint(name, "coupler", out.i, out.j, [c], out.s_i, out.s_j, out.axis_i, None, out.f_i, out.g_i))
+
+    def add_gear(self, name, j1: Joint, j2: Joint, z1, z2, internal=False, pressure_angle=np.radians(20)):
+        """Spur gears on part B of two parallel revolute joints; z1, z2 are teeth numbers (or pitch radii), the pitch radii follow
+        from the distance between the axes. The tooth force acts in the plane of the first joint's point."""
+        b1, b2 = self.bodies[j1.j], self.bodies[j2.j]
+        for j in (j1, j2):
+            if j.kind != "revolute": raise ValueError(f"gear '{name}': joint '{j.name}' must be a revolute joint")
+        if b1 is b2: raise ValueError(f"gear '{name}': the two joints must carry different parts")
+        h, h2 = self.bodies[j1.i].A @ j1.axis_i, self.bodies[j2.i].A @ j2.axis_i
+        if np.linalg.norm(cross(h, h2)) > 1e-4: raise ValueError(f"gear '{name}': the two axes are not parallel")
+        c1 = b1.r + b1.A @ j1.s_j; c2 = b2.r + b2.A @ j2.s_j; c2 = c2 - ((c2 - c1) @ h) * h
+        C = np.linalg.norm(c2 - c1)
+        if min(z1, z2) <= 0 or C < 1e-9 or (internal and z1 == z2): raise ValueError(f"gear '{name}': needs two different axes and valid teeth numbers")
+        if not internal: a1, a2, sep = C * z1 / (z1 + z2), -C * z2 / (z1 + z2), 1.0
+        elif z2 > z1: a1, a2, sep = -C * z1 / (z2 - z1), -C * z2 / (z2 - z1), -1.0
+        else: a1, a2, sep = C * z1 / (z1 - z2), C * z2 / (z1 - z2), -1.0
+        e = (c2 - c1) / C
+        m = GearMesh(b1.index, b1.local_vec(h), b1.local_point(c1), a1, b2.index, b2.local_point(c2), a2, sep, np.tan(pressure_angle))
+        m.ang = [self._coord(MeshAngle(m, b.index, b.local_vec(e))) for b in (b1, b2)]
+        P = c1 + a1 * e
+        return self._add_joint(Joint(name, "gear", b1.index, b2.index, [m], b1.local_point(P), b2.local_point(P)))
+
+    def add_rack(self, name, pinion: Joint, rack: Joint, radius, pressure_angle=np.radians(20), flip=False):
+        """Pinion on part B of a revolute joint, rack on part B of a prismatic joint. The rack lies on the side of the pinion
+        where the rack joint's point (or, if that is on the axis, its centre of mass) is; flip selects the other side."""
+        if pinion.kind != "revolute" or rack.kind != "prismatic": raise ValueError(f"rack '{name}': needs a revolute joint (pinion) and a prismatic joint (rack)")
+        b1, b2 = self.bodies[pinion.j], self.bodies[rack.j]
+        h, u = self.bodies[pinion.i].A @ pinion.axis_i, self.bodies[rack.i].A @ rack.axis_i
+        if abs(h @ u) > 1e-4: raise ValueError(f"rack '{name}': the rack must move at right angles to the pinion axis")
+        if radius <= 0: raise ValueError(f"rack '{name}': the pitch radius must be above 0")
+        c1 = b1.r + b1.A @ pinion.s_j; e = cross(u, h); e /= np.linalg.norm(e)
+        side = (b2.r + b2.A @ rack.s_j - c1) @ e
+        if abs(side) < 1e-9: side = (b2.r - c1) @ e
+        if (side < 0) != flip: e = -e
+        m = GearMesh(b1.index, b1.local_vec(h), b1.local_point(c1), radius, b2.index, b2.local_point(c1), 0.0, 1.0, np.tan(pressure_angle), b2.local_vec(e))
+        m.ang = [self._coord(MeshAngle(m, b1.index, b1.local_vec(e)))]
+        P = c1 + radius * e
+        return self._add_joint(Joint(name, "rack", b1.index, b2.index, [m], b1.local_point(P), b2.local_point(P)))
 
     def add_revolute(self, name, bi, bj, point, axis, motor=None):
         """motor: Function giving the relative rotation of j about the axis (rad) in addition to the initial angle."""
@@ -396,11 +616,50 @@ class Model:
         cs = [Spherical(i, si, j, sj), Dot1(i, hi, j, fj), Dot1(i, hi, j, gj), Dot1(i, fi, j, gj)]
         return self._add_joint(Joint(name, "fixed", i, j, cs, si, sj, hi, None, fi, gi))
 
-    def add_cylindrical(self, name, bi, bj, point, axis):
+    def add_universal(self, name, bi, bj, point, axis, axis2):
+        """axis: direction of shaft i, axis2: direction of shaft j. The cross pin on i is normal to both shafts at the start
+        pose (any normal when they are in line); the pin on j is at right angles to it."""
+        a, b = np.asarray(axis, float) / np.linalg.norm(axis), np.asarray(axis2, float) / np.linalg.norm(axis2)
+        if abs(a @ b) < 1e-3: raise ValueError(f"universal joint '{name}': the shafts must not be at right angles")
+        pi = cross(a, b); pi = pi / np.linalg.norm(pi) if np.linalg.norm(pi) > 1e-6 else perpendicular_pair(a)[0]
+        pj = cross(b, pi)
+        si, sj = bi.local_point(point), bj.local_point(point)
+        cs = [Spherical(bi.index, si, bj.index, sj), Dot1(bi.index, bi.local_vec(pi), bj.index, bj.local_vec(pj))]
+        return self._add_joint(Joint(name, "universal", bi.index, bj.index, cs, si, sj, bi.local_vec(a), None, bi.local_vec(pi), bi.local_vec(cross(a, pi))))
+
+    def add_primitive(self, name, kind, bi, bj, point, axis, axis2=None):
+        """planar: faces stay flush (3 rows, axis = normal). inplane: point of j stays in a plane of i (1). inline: point of j stays
+        on a line of i (2). parallel: axes stay parallel (2). perpendicular: axis on i and axis2 on j stay at right angles (1)."""
+        si, sj, hi, fi, gi, hj, fj, gj = self._joint_frames(bi, bj, point, axis)
+        i, j = bi.index, bj.index
+        par = lambda: [Dot1(i, hi, j, fj), Dot1(i, hi, j, gj)]
+        if kind == "planar": cs = [Dot2(i, hi, si, j, sj)] + par()
+        elif kind == "inplane": cs = [Dot2(i, hi, si, j, sj)]
+        elif kind == "inline": cs = [Dot2(i, fi, si, j, sj), Dot2(i, gi, si, j, sj)]
+        elif kind == "parallel": cs = par()
+        elif kind == "perpendicular":
+            b = np.asarray(axis2, float) / np.linalg.norm(axis2)
+            if abs(bi.A @ hi @ b) > 1e-3: raise ValueError(f"joint '{name}': the two axes are not at right angles")
+            cs = [Dot1(i, hi, j, bj.local_vec(b))]
+        else: raise ValueError(kind)
+        return self._add_joint(Joint(name, kind, i, j, cs, si, sj, hi, None, fi, gi))
+
+    def add_screw(self, name, bi, bj, point, axis, lead, motor=None):
+        """lead: advance of j along the axis per turn (m), positive = right-hand thread. motor drives the rotation."""
+        jt = self.add_cylindrical(name, bi, bj, point, axis, motor)
+        jt.kind = "screw"
+        c = Coupler(self.trans_coord(jt), self.rot_coord(jt), Linear(lead / (2 * np.pi)))
+        jt.constraints.append(c); self.constraints.append(c)
+        return jt
+
+    def add_cylindrical(self, name, bi, bj, point, axis, motor=None):
         si, sj, hi, fi, gi, hj, fj, gj = self._joint_frames(bi, bj, point, axis)
         i, j = bi.index, bj.index
         cs = [Dot2(i, fi, si, j, sj), Dot2(i, gi, si, j, sj), Dot1(i, hi, j, fj), Dot1(i, hi, j, gj)]
-        return self._add_joint(Joint(name, "cylindrical", i, j, cs, si, sj, hi, None, fi, gi))
+        drv = None
+        if motor is not None:
+            drv = RevoluteDriver(i, fi, gi, j, fj, _Offset(motor, 0.0)); cs.append(drv)
+        return self._add_joint(Joint(name, "cylindrical", i, j, cs, si, sj, hi, drv, fi, gi))
 
     def add_force(self, f): self.forces.append(f); return f
 
@@ -418,7 +677,7 @@ class Model:
     def pack(self):
         d = self.dynamic
         return np.concatenate([np.concatenate([b.r for b in d]), np.concatenate([b.q for b in d]),
-                               np.concatenate([b.v for b in d]), np.concatenate([b.w for b in d])])
+                               np.concatenate([b.v for b in d]), np.concatenate([b.w for b in d]), np.zeros(len(self.coords))])
 
     def unpack(self, y):
         n = len(self.dyn_idx)
@@ -432,7 +691,8 @@ class Model:
         for k, bi in enumerate(self.dyn_idx):
             r[bi], v[bi], w[bi] = R[k], V[k], W[k]
             q[bi] = Q[k] / np.linalg.norm(Q[k])
-        return State(r, q, v, w)
+        S = State(r, q, v, w); S.aux = y[13 * n:]
+        return S
 
     def write_back(self, S):
         for b in self.dynamic:
@@ -481,13 +741,13 @@ class Model:
         keep = set(self._independent_rows(G).tolist())
         out = {}
         for jt in self.joints:
-            rows = [self.row0[self.constraints.index(c)] + k for c in jt.constraints for k in range(c.rows)]
+            rows = [self.row0[self.constraints.index(c)] + k for c in jt.constraints if c in self.constraints for k in range(c.rows)]
             dropped = sum(1 for r in rows if r not in keep)
             if dropped: out[jt.name] = (dropped, len(rows))
         return out
 
     # -- dynamics
-    def dynamics(self, S, t, stab=0.0):
+    def dynamics(self, S, t, stab=0.0, again=False):
         """stab (1/s) > 0 adds Baumgarte terms that pull the state back onto the constraints."""
         N = len(self.bodies)
         F = np.zeros((N, 3)); T = np.zeros((N, 3))
@@ -515,6 +775,8 @@ class Model:
             K[:nd, nd:] = G[keep].T; K[nd:, :nd] = G[keep]
         sol = np.linalg.solve(K, np.concatenate([rhs, acc[keep]]))
         lam = np.zeros(self.m); lam[keep] = sol[nd:]
+        if not again and any([c.orient(lam[r0:r0 + 1]) for c, r0 in zip(self.constraints, self.row0) if isinstance(c, GearMesh)]):
+            return self.dynamics(S, t, stab, True)                    # load on the other tooth flank
         a = np.zeros((N, 3)); al = np.zeros((N, 3))
         for bi in self.dyn_idx:
             c = self.col[bi]; a[bi] = sol[c:c + 3]; al[bi] = sol[c + 3:c + 6]
@@ -531,6 +793,7 @@ class Model:
             out[3 * n + 4 * k:3 * n + 4 * k + 4] = 0.5 * quat_mul(np.array([0.0, *S.w[bi]]), S.q[bi])
             out[7 * n + 3 * k:7 * n + 3 * k + 3] = a[bi]
             out[10 * n + 3 * k:10 * n + 3 * k + 3] = al[bi]
+        for c in self.coords: out[13 * n + c.k] = c.rate(S)
         return out
 
     # -- consistent initial conditions / drift correction
@@ -568,7 +831,8 @@ class Model:
 
     def _repack(self, S):
         d = self.dyn_idx
-        return np.concatenate([S.r[d].ravel(), S.q[d].ravel(), S.v[d].ravel(), S.w[d].ravel()])
+        S.aux = np.array([c.value(S) for c in self.coords])
+        return np.concatenate([S.r[d].ravel(), S.q[d].ravel(), S.v[d].ravel(), S.w[d].ravel(), S.aux])
 
     # -- analysis
     def dof(self):
@@ -604,7 +868,7 @@ class Model:
                 break
         return res
 
-    def simulate_stiff(self, t_end, dt=0.01, rtol=1e-5, atol=1e-7, step_limit=None, drift_tol=1e-6, stab=50.0, callback=None):
+    def simulate_stiff(self, t_end, dt=0.01, rtol=1e-5, atol=1e-7, step_limit=None, drift_tol=1e-6, stab=50.0, jac_step=None, callback=None):
         """For contact and friction: one continuous implicit (BDF) run instead of a restart at every output frame.
         Baumgarte terms (rate stab, 1/s) hold the constraints during the run, with a restart if the drift exceeds drift_tol.
         Output frames are projected exactly onto the constraints and their reactions are computed without those terms. step_limit(S, a, alpha) -> longest step."""
@@ -621,7 +885,13 @@ class Model:
             return res.cancelled
         if frame(ts[0], y) or len(ts) == 1: return res
         def start(t, y, h):
-            return BDF(lambda tt, yy: self.rhs(tt, yy, stab), t, y, ts[-1], rtol=rtol, atol=atol, first_step=min(h, ts[-1] - t) if h else None)
+            f = lambda tt, yy: self.rhs(tt, yy, stab)
+            def jac(tt, yy):                                   # fixed increment: scipy's shrinks with atol and drowns in round-off
+                f0 = f(tt, yy); J = np.empty((len(yy), len(yy)))
+                for c in range(len(yy)):
+                    z = yy.copy(); z[c] += jac_step; J[:, c] = (f(tt, z) - f0) / (z[c] - yy[c])
+                return J
+            return BDF(f, t, y, ts[-1], rtol=rtol, atol=atol, first_step=min(h, ts[-1] - t) if h else None, jac=jac if jac_step else None)
         k = 1; s = start(0.0, y, min(dt, 1e-4))
         while s.status == "running":
             if step_limit is not None: s.max_step = max(step_limit(self.unpack(s.y), *self._last_acc), 1e-9)
@@ -694,14 +964,19 @@ class Result:
         Fs, Ms = [], []
         for fr in self.frames:
             Ft = np.zeros(3); Tt = np.zeros(3)
+            soft = dict(zip(map(id, joint.flex.cs), joint.flex.lam(fr.S, fr.t))) if joint.flex else {}
             for c in joint.constraints:
-                r0 = m.row0[m.constraints.index(c)]
-                lam = fr.lam[r0:r0 + c.rows]
+                if id(c) in soft: lam = soft[id(c)]
+                else:
+                    r0 = m.row0[m.constraints.index(c)]
+                    lam = fr.lam[r0:r0 + c.rows]
+                if isinstance(c, GearMesh): c.orient(lam)
                 for bi, blk in c.blocks(fr.S, fr.t):
                     if bi == joint.j:
                         Ft += -blk[:, :3].T @ lam; Tt += -blk[:, 3:].T @ lam
             P = fr.S.r[joint.j] + fr.S.A[joint.j] @ joint.s_j      # joint point as carried by body j
             Tp = Tt + np.cross(fr.S.r[joint.j] - P, Ft)
+            if joint.kind in ("gear", "rack"): Tp = np.zeros(3)        # the force acts at the pitch point
             if frame == "joint":
                 A = fr.S.A[joint.i]
                 E = np.array([A @ joint.f_i, A @ joint.g_i, A @ joint.axis_i]) if joint.axis_i is not None else np.eye(3)
@@ -722,9 +997,31 @@ class Result:
             for bi, blk in c.blocks(fr.S, fr.t):
                 if bi == joint.j:
                     h = fr.S.A[joint.i] @ joint.axis_i
-                    comp = (-blk[:, 3:].T @ lam) if joint.kind == "revolute" else (-blk[:, :3].T @ lam)
+                    comp = (-blk[:, 3:].T @ lam) if joint.kind != "prismatic" else (-blk[:, :3].T @ lam)
                     out.append(float(comp @ h))
         return np.array(out)
+
+    def joint_motion(self, joint: Joint):
+        """(displacement from the start pose, rate) of j against i: rotation about the axis, or travel for a prismatic joint."""
+        F = self.frames; i, j = joint.i, joint.j; S0 = F[0].S
+        h = np.array([f.S.A[i] @ joint.axis_i for f in F])
+        if joint.kind == "prismatic":
+            d = np.array([f.S.r[j] + f.S.A[j] @ joint.s_j - f.S.r[i] - f.S.A[i] @ joint.s_i for f in F])
+            x = np.einsum("ij,ij->i", d, h)
+            v = np.array([f.S.v[j] + cross(f.S.w[j], f.S.A[j] @ joint.s_j) - f.S.v[i] - cross(f.S.w[i], f.S.r[j] + f.S.A[j] @ joint.s_j - f.S.r[i]) for f in F])
+            return x - x[0], np.einsum("ij,ij->i", v, h)
+        fj = S0.A[j].T @ S0.A[i] @ joint.f_i
+        th = np.array([np.arctan2((f.S.A[j] @ fj) @ (f.S.A[i] @ joint.g_i), (f.S.A[j] @ fj) @ (f.S.A[i] @ joint.f_i)) for f in F])
+        rate = np.array([f.S.w[j] - f.S.w[i] for f in F]); rate = np.einsum("ij,ij->i", rate, h)
+        for k in range(1, len(F)):                          # turns between frames from the average speed
+            th[k] = _unwrap(th[k], th[k - 1] + 0.5 * (rate[k] + rate[k - 1]) * (F[k].t - F[k - 1].t))
+        return th, rate
+
+    def coupling_effort(self, joint: Joint):
+        """Gear, rack: tangential tooth force on part 2 (N, sign along the pitch direction). Ratio, cam: force along or torque
+        about the driven joint's axis, on the driven part."""
+        r0 = self.model.row0[self.model.constraints.index(joint.constraints[-1])]
+        return np.array([-fr.lam[r0] for fr in self.frames])
 
     def kinetic_energy(self):
         out = []

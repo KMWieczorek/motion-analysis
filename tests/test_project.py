@@ -67,3 +67,22 @@ def test_part_called_ground_is_renamed_and_contact_study_round_trips(tmp_path):
     res = NativeEngine().run(pr2.scene, 0.3, 0.01)
     W = pr2.scene.part("block").mass * 9.80665
     assert np.allclose(res.contact_force["ground_part | block"][-1], [0, 0, -W], atol=1e-3 * W)     # resting: weight pushes the floor down
+
+
+def test_bushings_share_load_and_couplings_round_trip():
+    from motion.scene import CouplingDef
+    pr = build(); sc = pr.scene; sc.forces = [ForceDef("g", "gravity", {"g": [0, 0, -9.80665]})]           # sideways to the mechanism
+    rigid = NativeEngine().run(sc, 0.05, 0.01); assert rigid.redundant == 3
+    sc.flex_mode = "all"; res = NativeEngine().run(Scene.from_json(sc.to_json()), 0.12, 0.005)
+    assert res.redundant == 0
+    th = th0 + 20.0 * res.t; x = r_ * np.cos(th) + np.sqrt(l_**2 - r_**2 * np.sin(th) ** 2)
+    p = res.point_kinematics("piston", [x[0], 0, 0])[0]
+    assert np.max(np.abs(p[:, 0] - x)) < 1e-4                                                             # joints give by less than 0.1 mm
+    W = 9.80665 * sum(q.mass for q in sc.parts if not q.fixed); k = [res.joint_names.index(n) for n in ("motor", "slide")]
+    up = res.joint_force[8:, k, 2]
+    assert np.allclose(up.sum(axis=1), W, rtol=0.05) and np.all(up > 0.05 * W)                            # both ground joints now carry weight
+    sc.flex_mode = "redundant"; assert NativeEngine().run(sc, 0.02, 0.01).redundant == 0
+    sc.flex_mode = "off"; sc.joints = [JointDef("a", "revolute", "ground", "crank", [0, 0, 0]), JointDef("b", "revolute", "ground", "rod", [.2, 0, 0])]
+    sc.couplings = [CouplingDef("g", "gear", "a", "b", dict(z1=20, z2=40, internal=False, pressure_angle=0.35))]
+    sc2 = Scene.from_json(sc.to_json()); assert sc2.couplings == sc.couplings
+    r = NativeEngine().run(sc2, 0.02, 0.01); assert r.joint_names == ["a", "b", "g"] and r.dof == 7 and np.allclose(r.joint_point[0, 2], [0.2 / 3, 0, 0])

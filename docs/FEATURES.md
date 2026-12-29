@@ -45,6 +45,12 @@ Assembly mates are used as joints. Mate types the pages mention: concentric, coi
 | Unsupported in Motion Analysis: width mates, slot mates, coincident mates of coordinate systems; symmetry only with two geometries | note | `c_Mates_Motion_Analysis_Studies` |
 | Cam, gear, screw, rack-pinion and other "mechanical" mates | ? | Not in the pages read for Motion Analysis. Not claimed. |
 
+Built here (`motion/core.py`, tests in `tests/test_joints.py`): revolute, prismatic, cylindrical, spherical, fixed, universal, screw,
+planar, point in plane, point on line, parallel, perpendicular; spur gears (external and internal, tooth force with pressure angle
+loads the pivots), rack and pinion, motion ratio, cam by lift profile. Ratio and cam couplings give no side load on bearings. Bevel gears
+only as a ratio. Any joint can be a bushing (spring-damper in its locked directions), alone or for all / all redundant joints; the
+default stiffness is our own choice.
+
 ## 4. Redundant constraints (`c_Redundant_Mates_SWMotion`, `c_Bushings_sw_motion`, `c_redundant_mate_force_results`)
 - Solver treats parts as infinitely stiff; extra constraints on one DOF are redundant.
 - Solver removes redundant mates automatically; reaction force at the removed mate is then zero. Help states automatic handling "can yield erroneous results".

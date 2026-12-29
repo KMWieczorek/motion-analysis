@@ -7,7 +7,7 @@ import math
 import numpy as np
 from PySide6 import QtCore, QtWidgets as W
 
-from .scene import JointDef, MotorDef, ForceDef, GROUND, JOINT_KINDS
+from .scene import JointDef, MotorDef, ForceDef, CouplingDef, GROUND, JOINT_KINDS, MOTOR_JOINTS, COUPLING_KINDS, BUSHING
 
 
 def _spin(lo=-1e9, hi=1e9, val=0.0, dec=6, suffix=""):
@@ -33,6 +33,39 @@ class PickMixin:
     pick_request = QtCore.Signal(object)       # callback(FaceInfo, part_name) installed by the main window
 
 
+HELP = {"revolute": "Hinge: turns about the axis.", "prismatic": "Slides along the axis, no rotation.", "cylindrical": "Slides along and turns about the axis.",
+        "spherical": "Ball joint.", "fixed": "No relative motion.", "universal": "Cardan joint between shaft A (axis) and shaft B (second axis).",
+        "screw": "Turns about the axis and advances by the lead per turn.", "planar": "Two flat faces stay flush; axis = face normal.",
+        "inplane": "Point of B stays in a plane of A; axis = plane normal.", "inline": "Point of B stays on a line of A.",
+        "parallel": "Axis of B stays parallel to the axis of A.", "perpendicular": "Second axis (on B) stays at right angles to the axis (on A)."}
+
+
+class BushingBox(W.QGroupBox):
+    """Stiffness and damping of a flexible joint."""
+    def __init__(self, title, vals=None, checkable=True):
+        super().__init__(title); self.setCheckable(checkable); f = W.QFormLayout(self); d = math.degrees(1)
+        self.kt = _spin(1e-3, 1e12, 0, 3, " N/mm"); self.ct = _spin(0, 1e12, 0, 4, " N·s/mm")
+        self.kr = _spin(0, 1e12, 0, 4, " N·m/deg"); self.cr = _spin(0, 1e12, 0, 5, " N·m·s/deg")
+        self.u = {"kt": (self.kt, 1e3), "ct": (self.ct, 1e3), "kr": (self.kr, d), "cr": (self.cr, d)}      # SI per display unit
+        for k, lab in (("kt", "Stiffness"), ("ct", "Damping"), ("kr", "Rotational stiffness"), ("cr", "Rotational damping")):
+            self.u[k][0].setObjectName(f"bush_{k}"); f.addRow(lab, self.u[k][0])
+        self.set(vals or BUSHING)
+        if checkable: self.setChecked(bool(vals))
+
+    def set(self, v):
+        for k, (w, s) in self.u.items(): w.setValue(v[k] / s)
+
+    def get(self): return {k: w.value() * s for k, (w, s) in self.u.items()}
+
+
+class BushingDialog(W.QDialog):
+    def __init__(self, parent, vals):
+        super().__init__(parent); self.setWindowTitle("Bushing stiffness"); self.setObjectName("BushingDialog")
+        l = W.QVBoxLayout(self); self.box = BushingBox("Used for joints replaced by bushings", vals, False); l.addWidget(self.box)
+        n = W.QLabel("How redundant joints share the load depends on these values. The defaults are starting values, not measured data."); n.setWordWrap(True); l.addWidget(n)
+        bb = W.QDialogButtonBox(W.QDialogButtonBox.Ok | W.QDialogButtonBox.Cancel); bb.accepted.connect(self.accept); bb.rejected.connect(self.reject); l.addWidget(bb)
+
+
 class JointDialog(W.QDialog):
     def __init__(self, parent, part_names, joint: JointDef | None = None, request_pick=None, next_name="Joint1"):
         super().__init__(parent)
@@ -48,6 +81,10 @@ class JointDialog(W.QDialog):
         f.addRow("Name", self.name); f.addRow("Type", self.kind)
         f.addRow("Part A (reference)", self.a); f.addRow("Part B (reactions reported on B)", self.b)
         f.addRow("Point (world)", self.point); f.addRow("Axis (world)", self.axis); f.addRow(pick)
+        self.axis2 = Vec3((0, 0, 1), name="axis2"); self.axis2_l = W.QLabel("Second axis (on B, world)"); f.addRow(self.axis2_l, self.axis2)
+        self.lead = _spin(val=5.0, suffix=" mm/turn"); self.lead.setObjectName("joint_lead"); self.lead_l = W.QLabel("Lead (+ = right-hand)"); f.addRow(self.lead_l, self.lead)
+        self.help = W.QLabel(); self.help.setWordWrap(True); f.insertRow(2, self.help)
+        self.bush = BushingBox("Flexible joint (bushing)", joint.bushing if joint else None); self.bush.setObjectName("bushing_group")
         self.mbox = W.QGroupBox("Motor on this joint"); self.mbox.setCheckable(True); self.mbox.setChecked(False); self.mbox.setObjectName("motor_group")
         ml = W.QFormLayout(self.mbox)
         self.mkind = W.QComboBox(); self.mkind.setObjectName("motor_kind")
@@ -72,20 +109,25 @@ class JointDialog(W.QDialog):
         for k, lst in self.rows.items():
             for lab, w in lst:
                 lw = W.QLabel(lab); ml.addRow(lw, w); self._mrows.append((k, lw, w))
-        f.addRow(self.mbox)
+        f.addRow(self.mbox); f.addRow(self.bush); self.bush.toggled.connect(self._refresh)
         bb = W.QDialogButtonBox(W.QDialogButtonBox.Ok | W.QDialogButtonBox.Cancel); bb.accepted.connect(self.accept); bb.rejected.connect(self.reject)
         f.addRow(bb)
         self.kind.currentTextChanged.connect(self._refresh); self.mkind.currentTextChanged.connect(self._refresh)
         if joint:
             self.kind.setCurrentText(joint.kind); self.a.setCurrentText(joint.a); self.b.setCurrentText(joint.b)
             self.point.set(np.array(joint.point) * 1e3); self.axis.set(joint.axis)
+            if joint.axis2: self.axis2.set(joint.axis2)
+            if joint.kind == "screw": self.lead.setValue(joint.lead * 1e3)
             if joint.motor: self._load_motor(joint)
         self._refresh()
 
-    def _rot(self): return self.kind.currentText() == "revolute"
+    def _rot(self): return self.kind.currentText() != "prismatic"
 
     def _refresh(self):
-        can = self.kind.currentText() in ("revolute", "prismatic")
+        kd = self.kind.currentText(); can = kd in MOTOR_JOINTS; self.help.setText(HELP[kd])
+        for w in (self.axis2, self.axis2_l): w.setVisible(kd in ("universal", "perpendicular"))
+        for w in (self.lead, self.lead_l): w.setVisible(kd == "screw")
+        for w in self.bush.findChildren(W.QWidget): w.setVisible(self.bush.isChecked())
         self.mbox.setEnabled(can)
         if not can: self.mbox.setChecked(False)
         k = self.mkind.currentText()
@@ -111,8 +153,8 @@ class JointDialog(W.QDialog):
 
     def _load_motor(self, joint):
         m = joint.motor; self.mbox.setChecked(True); self.mkind.setCurrentText(m.kind); p = m.params
-        a = 180 / math.pi if joint.kind == "revolute" else 1e3
-        if m.kind == "constant": self.p_speed.setValue(p["speed"] * (60 / (2 * math.pi) if joint.kind == "revolute" else 1e3))
+        a = 180 / math.pi if joint.kind != "prismatic" else 1e3
+        if m.kind == "constant": self.p_speed.setValue(p["speed"] * (60 / (2 * math.pi) if joint.kind != "prismatic" else 1e3))
         elif m.kind == "oscillating":
             self.p_amp.setValue(p["amplitude"] * a); self.p_freq.setValue(p["freq_hz"]); self.p_phase.setValue(math.degrees(p.get("phase", 0))); self.p_off.setValue(p.get("offset", 0) * a)
         elif m.kind == "distance": self.p_disp.setValue(p["displacement"] * a); self.p_t0.setValue(p["start"]); self.p_dur.setValue(p["duration"])
@@ -135,7 +177,100 @@ class JointDialog(W.QDialog):
             motor = MotorDef(k, p)
         ax = np.array(self.axis.get(), float)
         return JointDef(self.name.text().strip() or "Joint", self.kind.currentText(), self.a.currentText(), self.b.currentText(),
-                        (np.array(self.point.get()) * 1e-3).tolist(), (ax / np.linalg.norm(ax)).tolist() if np.linalg.norm(ax) else [0, 0, 1], motor)
+                        (np.array(self.point.get()) * 1e-3).tolist(), (ax / np.linalg.norm(ax)).tolist() if np.linalg.norm(ax) else [0, 0, 1], motor,
+                        self.axis2.get() if self.kind.currentText() in ("universal", "perpendicular") else None,
+                        self.lead.value() * 1e-3 if self.kind.currentText() == "screw" else 0.0, self.bush.get() if self.bush.isChecked() else None)
+
+
+class CouplingDialog(W.QDialog):
+    """Gears, rack and pinion, ratio and cam between two existing joints."""
+    LABEL = {"gear": "Gears", "rack": "Rack and pinion", "ratio": "Motion ratio", "cam": "Cam and follower"}
+    NOTE = {"gear": "Gears are part B of two parallel revolute joints. Pitch radii follow from the axis distance and the teeth. The tooth force loads the pivots.",
+            "rack": "Pinion: part B of a revolute joint. Rack: part B of a prismatic joint at right angles to it.",
+            "ratio": "Joint 2 moves by the ratio times joint 1. Carries force or torque along the joint axes only: no side load on the bearings.",
+            "cam": "Joint 2 follows the lift for the angle of joint 1. It never lifts off and gives no side load; for the real cam shape use Add contact."}
+
+    def __init__(self, parent, joints, c: CouplingDef | None = None, next_name="Coupling1"):
+        super().__init__(parent); self.setWindowTitle("Gear / cam / coupling"); self.setObjectName("CouplingDialog"); self.kinds = {j.name: j.kind for j in joints}
+        f = W.QFormLayout(self); rot = [j.name for j in joints if j.kind in ("revolute", "screw")]; lin = [j.name for j in joints if j.kind == "prismatic"]
+        self._names = {"gear": ([j.name for j in joints if j.kind == "revolute"],) * 2, "rack": ([j.name for j in joints if j.kind == "revolute"], lin), "ratio": (rot + lin, rot + lin), "cam": (rot, lin + rot)}
+        self.name = W.QLineEdit(c.name if c else next_name); self.name.setObjectName("coupling_name")
+        self.kind = W.QComboBox(); self.kind.setObjectName("coupling_kind"); self.kind.addItems([self.LABEL[k] for k in COUPLING_KINDS])
+        self.note = W.QLabel(); self.note.setWordWrap(True)
+        self.ja = W.QComboBox(); self.ja.setObjectName("coupling_a"); self.jb = W.QComboBox(); self.jb.setObjectName("coupling_b")
+        for lab, w in (("Name", self.name), ("Type", self.kind), ("", self.note), ("Joint 1 (driver)", self.ja), ("Joint 2 (driven)", self.jb)): f.addRow(lab, w)
+        self.z1 = _spin(1e-3, 1e6, 20, 3); self.z2 = _spin(1e-3, 1e6, 40, 3); self.internal = W.QCheckBox("Internal (ring) gear"); self.pa = _spin(0, 45, 20, 2, " deg")
+        self.rad = _spin(1e-6, 1e6, 20, 4, " mm"); self.flip = W.QCheckBox("Rack on the other side of the pinion")
+        self.ratio = _spin(val=1.0); self.ratio_l = W.QLabel()
+        self.prof = W.QComboBox(); self.prof.addItems(["rise, dwell, fall", "table"])
+        self.lift = _spin(val=10.0); self.rise = _spin(0.01, 360, 90, 3, " deg"); self.dwell = _spin(0, 360, 60, 3, " deg"); self.fall = _spin(0.01, 360, 90, 3, " deg"); self.start = _spin(-360, 360, 0, 3, " deg")
+        self.table = W.QPlainTextEdit("0, 0\n90, 5\n180, 10\n270, 5"); self.table.setMaximumHeight(90)
+        self.rows = []
+        for ks, lab, w in (("gear", "Teeth, gear 1", self.z1), ("gear", "Teeth, gear 2", self.z2), ("gear", "", self.internal), ("rack", "Pitch radius", self.rad), ("rack", "", self.flip),
+                           ("gear rack", "Pressure angle", self.pa), ("ratio", self.ratio_l, self.ratio), ("cam", "Profile", self.prof), ("cam0", "Lift", self.lift), ("cam0", "Rise", self.rise),
+                           ("cam0", "Dwell at top", self.dwell), ("cam0", "Fall", self.fall), ("cam0", "Rise starts at", self.start), ("cam1", "Cam angle (deg), lift", self.table)):
+            lw = lab if isinstance(lab, W.QLabel) else W.QLabel(lab); f.addRow(lw, w); self.rows.append((ks.split(), lw, w))
+        for n in ("z1", "z2", "internal", "pa", "rad", "flip", "ratio", "prof", "lift", "rise", "dwell", "fall", "start", "table"): getattr(self, n).setObjectName(f"coupling_{n}")
+        self.err = W.QLabel(); self.err.setWordWrap(True); self.err.setStyleSheet("color:#ff8080"); f.addRow(self.err)
+        bb = W.QDialogButtonBox(W.QDialogButtonBox.Ok | W.QDialogButtonBox.Cancel); bb.accepted.connect(self._ok); bb.rejected.connect(self.reject); f.addRow(bb)
+        self.kind.currentTextChanged.connect(self._kind); self.prof.currentTextChanged.connect(self._refresh)
+        self.ja.currentTextChanged.connect(self._refresh); self.jb.currentTextChanged.connect(self._refresh)
+        if c: self.kind.setCurrentText(self.LABEL[c.kind])
+        self._kind()
+        if c: self._load(c)
+
+    def k(self): return COUPLING_KINDS[self.kind.currentIndex()]
+    def _lin(self, combo): return self.kinds.get(combo.currentText()) == "prismatic"
+    def _out(self): return 1e-3 if self._lin(self.jb) else math.pi / 180            # SI per display unit of joint 2
+
+    def _kind(self):
+        for cb, names in zip((self.ja, self.jb), self._names[self.k()]):
+            old = cb.currentText(); cb.blockSignals(True); cb.clear(); cb.addItems(names)
+            if old in names: cb.setCurrentText(old)
+            cb.blockSignals(False)
+        if self.jb.currentText() == self.ja.currentText() and self.jb.count() > 1: self.jb.setCurrentIndex(1 if self.ja.currentIndex() == 0 else 0)
+        self._refresh()
+
+    def _refresh(self):
+        k = self.k(); on = {k, "cam0" if self.prof.currentIndex() == 0 else "cam1"} if k == "cam" else {k}
+        for ks, lw, w in self.rows: v = bool(on & set(ks)); lw.setVisible(v); w.setVisible(v)
+        self.note.setText(self.NOTE[k]); self.err.clear()
+        a, b = self._lin(self.ja), self._lin(self.jb)
+        self.ratio_l.setText(("mm" if b else "deg") + " of joint 2 per " + ("mm" if a else "turn" if b else "deg") + " of joint 1")
+        self.lift.setSuffix(" mm" if b else " deg"); self.adjustSize()
+
+    def _rs(self): return self._out() / (1e-3 if self._lin(self.ja) else 2 * math.pi if self._lin(self.jb) else math.pi / 180)
+
+    def _load(self, c):
+        p = c.params; self.ja.setCurrentText(c.joint_a); self.jb.setCurrentText(c.joint_b)
+        if c.kind == "gear": self.z1.setValue(p["z1"]); self.z2.setValue(p["z2"]); self.internal.setChecked(p["internal"])
+        if c.kind == "rack": self.rad.setValue(p["radius"] * 1e3); self.flip.setChecked(p["flip"])
+        if c.kind in ("gear", "rack"): self.pa.setValue(math.degrees(p["pressure_angle"]))
+        if c.kind == "ratio": self.ratio.setValue(p["ratio"] / self._rs())
+        if c.kind == "cam":
+            if p.get("table"): self.prof.setCurrentIndex(1); self.table.setPlainText("\n".join(f"{a:g}, {y / self._out():.9g}" for a, y in p["table"]))
+            else:
+                self.lift.setValue(p["lift"] / self._out())
+                for n in ("rise", "dwell", "fall", "start"): getattr(self, n).setValue(math.degrees(p[n]))
+
+    def _ok(self):
+        try:
+            c = self.result()
+            if not c.joint_a or not c.joint_b or c.joint_a == c.joint_b: raise ValueError("Needs two different joints of the right type. Add them first.")
+            if c.kind in ("ratio", "cam"): c.function()
+        except (ValueError, IndexError) as ex: self.err.setText(str(ex)); return
+        self.accept()
+
+    def result(self) -> CouplingDef:
+        k = self.k(); r = math.radians
+        if k == "gear": p = dict(z1=self.z1.value(), z2=self.z2.value(), internal=self.internal.isChecked(), pressure_angle=r(self.pa.value()))
+        elif k == "rack": p = dict(radius=self.rad.value() * 1e-3, flip=self.flip.isChecked(), pressure_angle=r(self.pa.value()))
+        elif k == "ratio": p = dict(ratio=self.ratio.value() * self._rs())
+        elif self.prof.currentIndex() == 1:
+            rows = [x.replace(";", ",").split(",") for x in self.table.toPlainText().strip().splitlines() if x.strip()]
+            p = dict(table=[[float(x[0]), float(x[1]) * self._out()] for x in rows])
+        else: p = dict(lift=self.lift.value() * self._out(), rise=r(self.rise.value()), dwell=r(self.dwell.value()), fall=r(self.fall.value()), start=r(self.start.value()))
+        return CouplingDef(self.name.text().strip() or "Coupling", k, self.ja.currentText(), self.jb.currentText(), p)
 
 
 class SpringDialog(W.QDialog):
@@ -218,13 +353,13 @@ class ContactDialog(W.QDialog):
         self.c = _spin(0, 1e9, 0.5, 4, " N·s/mm"); self.dmax = _spin(1e-5, 1e3, 0.01, 5, " mm")
         self.fric = W.QCheckBox("Friction"); self.fric.setChecked(True); self.fric.setObjectName("contact_friction")
         self.mus = _spin(0, 10, 0.3, 3); self.mud = _spin(0, 10, 0.25, 3)
-        self.vs = _spin(1e-4, 1e6, 1.0, 4, " mm/s"); self.vd = _spin(2e-4, 1e6, 10.0, 4, " mm/s")
+        self.vs = _spin(1e-4, 1e6, 0.1, 4, " mm/s"); self.vd = _spin(2e-4, 1e6, 10.16, 4, " mm/s")
         for w, o in ((self.k, "k"), (self.e, "e"), (self.c, "c"), (self.mus, "mus"), (self.mud, "mud")): w.setObjectName(f"contact_{o}")
         for lab, w in (("Name", self.name), ("Parts that can touch", sa), ("Stiffness k (N/mm^e)", self.k), ("Exponent e", self.e),
                        ("Max damping", self.c), ("Penetration at max damping", self.dmax), ("", self.fric), ("Static coefficient", self.mus),
                        ("at slip speed", self.vs), ("Dynamic coefficient", self.mud), ("from slip speed", self.vd)): f.addRow(lab, w)
         for w in (self.mus, self.mud, self.vs, self.vd): self.fric.toggled.connect(w.setEnabled)
-        note = W.QLabel("Impact force depends strongly on stiffness and damping. The defaults are starting values, not material data."); note.setWordWrap(True); f.addRow(note)
+        note = W.QLabel("Impact force depends strongly on stiffness and damping. The stiffness and damping defaults are starting values, not material data. Friction defaults: dry steel, from the SolidWorks help."); note.setWordWrap(True); f.addRow(note)
         self.err.setObjectName("contact_error"); self.err.setStyleSheet("color:#ff8080"); f.addRow(self.err)
         bb = W.QDialogButtonBox(W.QDialogButtonBox.Ok | W.QDialogButtonBox.Cancel); bb.accepted.connect(self._ok); bb.rejected.connect(self.reject); f.addRow(bb)
         if force:

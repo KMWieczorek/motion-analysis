@@ -15,12 +15,14 @@ CATALOG = {
         ("Linear acceleration", "part", "mm/s²", 1e3),
         ("Angular velocity", "part", "rad/s", 1.0),
         ("Angular acceleration", "part", "rad/s²", 1.0),
+        ("Joint angle / travel", "motion", "deg or mm", 1.0),
     ],
     "Forces": [
         ("Reaction force", "joint", "N", 1.0),
         ("Reaction moment", "joint", "N·m", 1.0),
         ("Motor force / torque", "motor", "N or N·m", 1.0),
         ("Contact force", "contact", "N", 1.0),
+        ("Gear, rack or coupling load", "coupling", "N or N·m", 1.0),
     ],
     "Momentum / Energy / Power": [
         ("Translational momentum", "part", "kg·m/s", 1.0),
@@ -71,6 +73,14 @@ def evaluate(res: RunResult, project, category: str, name: str, target: str, com
         a, b = target.split(" | ")
         y = res.contact_force[target] if target in res.contact_force else -res.contact_force[f"{b} | {a}"]
         return t, _comp(y, comp), f"{lab} on {a} from {b} (N)"
+    if entry[1] == "motion":
+        lin = project.scene.joint(target).kind == "prismatic"
+        return t, res.joint_motion[target] * (1e3 if lin else 180 / np.pi), f"Joint {'travel' if lin else 'angle'} [{target}] ({'mm' if lin else 'deg'})"
+    if entry[1] == "coupling":
+        c = next(c for c in project.scene.couplings if c.name == target)
+        if c.kind in ("gear", "rack"): return t, res.coupling_effort[target], f"Tangential tooth force [{target}] (N)"
+        lin = project.scene.joint(c.joint_b).kind == "prismatic"
+        return t, res.coupling_effort[target], f"{'Force' if lin else 'Torque'} on driven part [{target}] ({'N' if lin else 'N·m'})"
     if entry[1] == "motor":
         y = res.motor_effort[target]
         if name == "Motor power":

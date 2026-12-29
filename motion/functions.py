@@ -102,3 +102,34 @@ class Expression(Function):
     def value(self, t): return float(self._f(t))
     def d1(self, t): return float(self._d1(t))
     def d2(self, t): return float(self._d2(t))
+
+
+class CamTable(Function):
+    """Cam lift over one turn from (angle, lift) points: periodic cubic spline. x is the cam angle in rad, lift is zero at x = 0."""
+    def __init__(self, angle_deg, lift):
+        a = np.radians(np.asarray(angle_deg, float)); y = np.asarray(lift, float)
+        if len(a) < 3 or np.any(np.diff(a) <= 0) or a[-1] - a[0] > 2 * np.pi + 1e-9:
+            raise ValueError("cam table: needs at least 3 rows, rising angles, within one turn")
+        if a[-1] - a[0] < 2 * np.pi - 1e-9: a = np.r_[a, a[0] + 2 * np.pi]; y = np.r_[y, y[0]]
+        elif abs(y[-1] - y[0]) > 1e-12: raise ValueError("cam table: the lift after one full turn must equal the first lift")
+        else: y = np.r_[y[:-1], y[0]]
+        self._f = CubicSpline(a, y, bc_type="periodic"); self._d1, self._d2 = self._f.derivative(1), self._f.derivative(2)
+        self._y0 = float(self._f(0.0))
+    def value(self, x): return float(self._f(x)) - self._y0
+    def d1(self, x): return float(self._d1(x))
+    def d2(self, x): return float(self._d2(x))
+
+
+class CamRise(Function):
+    """Rise, dwell, fall, dwell cam. Rise and fall are quintic (3-4-5 polynomial: no jumps in speed or acceleration).
+    Angles in rad; start = cam angle at which the rise begins."""
+    def __init__(self, lift, rise, dwell, fall, start=0.0):
+        if min(rise, fall) <= 0 or dwell < 0 or rise + dwell + fall > 2 * np.pi + 1e-9:
+            raise ValueError("cam: rise and fall must be above 0 and rise + dwell + fall at most 360 degrees")
+        self.p = float(start); self.up = Smoothstep(lift, 0.0, rise); self.dn = Smoothstep(-lift, rise + dwell, fall)
+        self._y0 = self._sum("value", 0.0)
+    def _sum(self, m, x):
+        u = (x - self.p) % (2 * np.pi); return getattr(self.up, m)(u) + getattr(self.dn, m)(u)
+    def value(self, x): return self._sum("value", x) - self._y0
+    def d1(self, x): return self._sum("d1", x)
+    def d2(self, x): return self._sum("d2", x)
