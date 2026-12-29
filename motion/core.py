@@ -16,7 +16,6 @@ from dataclasses import dataclass, field
 
 import numpy as np
 from scipy.integrate import solve_ivp
-from scipy.linalg import qr
 
 from .functions import Function, as_function, Constant
 
@@ -451,15 +450,37 @@ class Model:
         return phi, G, vel, acc
 
     @staticmethod
-    def _independent_rows(G, tol=1e-9):
-        if G.shape[0] == 0:
+    def _independent_rows(G, tol=1e-7):
+        """Greedy in constraint order: a row is kept if it is independent of the rows kept before it.
+        Dropped rows get zero multipliers (reaction zero); which row of a dependent set is dropped is therefore
+        the later one in the order the joints were added."""
+        m = G.shape[0]
+        if m == 0:
             return np.array([], int)
-        _, R, piv = qr(G.T, mode="economic", pivoting=True)
-        d = np.abs(np.diag(R))
-        if d.size == 0 or d[0] == 0:
-            return np.array([], int)
-        rank = int(np.sum(d > tol * d[0]))
-        return np.sort(piv[:rank])
+        keep, Q = [], np.zeros((0, G.shape[1]))
+        for i in range(m):
+            g = G[i]; n = np.linalg.norm(g)
+            if n < 1e-14:
+                continue
+            r = g - Q.T @ (Q @ g)
+            r = r - Q.T @ (Q @ r)                      # re-orthogonalise
+            rn = np.linalg.norm(r)
+            if rn > tol * n:
+                keep.append(i); Q = np.vstack([Q, r / rn])
+        return np.array(keep, int)
+
+    def redundancy_report(self):
+        """{joint name: (rows dropped, rows total)} at the initial configuration (only joints with dropped rows)."""
+        self._layout()
+        S = self.unpack(self.pack())
+        _, G, _, _ = self._assemble(S, 0.0, False, False)
+        keep = set(self._independent_rows(G).tolist())
+        out = {}
+        for jt in self.joints:
+            rows = [self.row0[self.constraints.index(c)] + k for c in jt.constraints for k in range(c.rows)]
+            dropped = sum(1 for r in rows if r not in keep)
+            if dropped: out[jt.name] = (dropped, len(rows))
+        return out
 
     # -- dynamics
     def dynamics(self, S, t):
@@ -547,11 +568,16 @@ class Model:
         rank = len(self._independent_rows(G))
         return self.nd - rank, self.m - rank
 
-    def simulate(self, t_end, dt=0.01, rtol=1e-9, atol=1e-11, method="DOP853", t0=0.0, max_step=None):
+    def simulate(self, t_end, dt=0.01, rtol=1e-9, atol=1e-11, method="DOP853", t0=0.0, max_step=None, callback=None):
+        """callback(t, t_end) is called after every frame; return True from it to cancel."""
         self._layout()
-        y = self.project(self.pack(), t0)
+        y0 = self.pack()
+        S0 = self.unpack(y0)
+        init_res = float(np.max(np.abs(self._assemble(S0, t0, False, False)[0]), initial=0.0))
+        y = self.project(y0, t0)
         ts = np.arange(t0, t_end + 0.5 * dt, dt)
         res = Result(self, [])
+        res.initial_residual = init_res
         for k, t in enumerate(ts):
             if k > 0:
                 sol = solve_ivp(self.rhs, (ts[k - 1], t), y, method=method, rtol=rtol, atol=atol,
@@ -562,6 +588,9 @@ class Model:
             S = self.unpack(y)
             a, al, lam, _ = self.dynamics(S, t)
             res.frames.append(Frame(t, S, a, al, lam))
+            if callback is not None and callback(t, t_end):
+                res.cancelled = True
+                break
         return res
 
 
@@ -585,6 +614,8 @@ class Frame:
 class Result:
     def __init__(self, model, frames):
         self.model, self.frames = model, frames
+        self.initial_residual = 0.0
+        self.cancelled = False
 
     @property
     def t(self): return np.array([f.t for f in self.frames])

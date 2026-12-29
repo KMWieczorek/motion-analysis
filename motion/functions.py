@@ -70,3 +70,35 @@ class Scaled(Function):
 
 def as_function(x) -> Function:
     return x if isinstance(x, Function) else Constant(x)
+
+
+class Smoothstep(Function):
+    """0 -> D over [t0, t0+T] with a quintic smoothstep (zero velocity and acceleration at both ends).
+    Used for the 'distance' motor; the SolidWorks help does not state its profile, so this is our own choice."""
+    def __init__(self, D, t0, T): self.D, self.t0, self.T = float(D), float(t0), float(T)
+    def _s(self, t): return min(max((t - self.t0) / self.T, 0.0), 1.0)
+    def value(self, t):
+        s = self._s(t); return self.D * s**3 * (10 - 15 * s + 6 * s * s)
+    def d1(self, t):
+        s = self._s(t)
+        return 0.0 if (t < self.t0 or t > self.t0 + self.T) else self.D / self.T * 30 * s * s * (1 - s) ** 2
+    def d2(self, t):
+        s = self._s(t)
+        return 0.0 if (t < self.t0 or t > self.t0 + self.T) else self.D / self.T**2 * 60 * s * (1 - s) * (1 - 2 * s)
+
+
+class Expression(Function):
+    """Expression of time t, e.g. '0.5*sin(3*t)'; derivatives are symbolic (sympy)."""
+    def __init__(self, text):
+        import sympy as sp
+        t = sp.Symbol("t")
+        expr = sp.sympify(text, locals={"t": t})
+        if expr.free_symbols - {t}:
+            raise ValueError(f"unknown symbols in expression: {sorted(map(str, expr.free_symbols - {t}))}")
+        self.text = text
+        self._f = sp.lambdify(t, expr, "numpy")
+        self._d1 = sp.lambdify(t, sp.diff(expr, t), "numpy")
+        self._d2 = sp.lambdify(t, sp.diff(expr, t, 2), "numpy")
+    def value(self, t): return float(self._f(t))
+    def d1(self, t): return float(self._d1(t))
+    def d2(self, t): return float(self._d2(t))

@@ -1,0 +1,12 @@
+# motion-analysis
+Rigid body motion analysis for CAD assemblies, modelled on SolidWorks Motion Analysis (Windows, personal use).
+Feature list with sources and scope: `docs/FEATURES.md`. Engine evaluation: `docs/ENGINE.md`.
+
+    python -m venv .venv ; .venv\Scripts\pip install -r requirements.txt
+    .venv\Scripts\python -m motion samples\slider_crank.step
+
+Workflow: Open STEP -> Add joint / motor (pick a hole or face in the 3D view for point and axis) -> optional spring, force, gravity ->
+Degrees of freedom -> Solve -> slider / Play, Reaction vectors, Plots, Export CSV.
+
+Tests: `pytest tests` (solver against analytic answers) and `python tests/gui_flow.py` (real mouse and key events in a visible window; screenshots in `_shots/`).
+The solver sits behind `motion.engine.Engine`, so another engine can replace it.
