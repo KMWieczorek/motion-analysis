@@ -55,7 +55,7 @@ def test_motor_off_coasts_and_force_events(engine):
     r, x, v = run(sc, 0.6)
     assert v[19] == pytest.approx(0.2, abs=1e-6) and v[-1] == pytest.approx(0.2 + 3 * 0.1 + 2 * 0.1 + 1 * 0.105, abs=3e-5)
     assert np.allclose(r.motor_effort["s"][12:], 0) and np.allclose(r.motor_effort["s"][2:9], 0, atol=1e-6) and r.constraint_residual.max() < 1e-9
-    f = next(l for l in r.loads if l["source"] == "f")["force"][:, 0]; assert f[15] == 0 and f[25] == 3 and f[35] == pytest.approx(2) and f[45] == 1 and f[55] == 0
+    f = next(l for l in r.loads if l["source"] == "f")["force"][:, 0]; assert np.allclose(f[[15, 25, 35, 45, 55]], [0, 3, 2, 1, 0], atol=1e-9)
     if engine == "smooth": assert max(balance(r, sc)["block"]) < 1e-9
 
 

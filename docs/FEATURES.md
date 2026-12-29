@@ -26,7 +26,7 @@ Status column (2026-12-29): **Built**, **Partly** (what is missing is named), **
 |---|---|---|---|
 | Rigid bodies with mass, inertia from material density and geometry | R+ | `c_Motion_Analysis`, troubleshooting (density and units drive reaction forces) | **Built** (density per part) |
 | Six DOF per free body; DOF count and redundancy report ("Degrees of Freedom" dialog) | R | `c_degrees_freedom_motion` | **Built** |
-| Rigid groups / rigid subassemblies (components merged into one body, mates inside ignored, mass and inertia combined, fixed if one member fixed) | R | `c_Rigid_Groups` | **Not built**; a fixed joint between the parts does the same job, one joint per part |
+| Rigid groups / rigid subassemblies (components merged into one body, mates inside ignored, mass and inertia combined, fixed if one member fixed) | R | `c_Rigid_Groups` | **Built** (contact counts a group as one part; loads are given for the group as a whole) |
 | Fixed (ground) components | R | `c_Rigid_Groups` | **Built** |
 | Motion-study-specific mates (independent of assembly mates) | R | `c_motion_study_specific_mates` | **Built** (all joints belong to the study) |
 | Motion layout sketches | X | `c_motion_layout_sketches` (sketch-driven set-up in SolidWorks) | Outside |
@@ -37,8 +37,8 @@ Status column (2026-12-29): **Built**, **Partly** (what is missing is named), **
 Assembly mates are used as joints. Mate types the pages mention: concentric, coincident, distance, angle, hinge, path, linear/linear coupler, symmetry, mate primitives.
 | Feature | Scope | Note | Status |
 |---|---|---|---|
-| Concentric (removes 2 trans + 2 rot DOF), coincident, distance, angle mates | R | `c_degrees_freedom_motion`, `t_hinge_mates` | **Partly**: as joints and primitives; no angle mate at any angle, no distance that changes or has limits |
-| Hinge mate (concentric + coincident, 1 rotational DOF, optional angle limits, reactions reported on the hinge) | R | `t_hinge_mates` | **Partly**: hinge and its reactions, no angle limits |
+| Concentric (removes 2 trans + 2 rot DOF), coincident, distance, angle mates | R | `c_degrees_freedom_motion`, `t_hinge_mates` | **Partly**: as joints and primitives, travel and angle limits for slide, cylindrical, hinge and screw joints; no angle mate at any angle, no distance that changes |
+| Hinge mate (concentric + coincident, 1 rotational DOF, optional angle limits, reactions reported on the hinge) | R | `t_hinge_mates` | **Built** (hinge with angle limits and bounce, rigid stops) |
 | Linear/linear coupler (linear motion coupled to ground or a reference component) | R | `c_motion_components_linear_couplers` | **Built** (motion ratio) |
 | Path mate and path-mate motor (displacement, velocity or acceleration along a path) | R+ | `Chunk818636126`, `HIDD_DVE_AEMSIM_MOTORS_NEW` | **Not built** |
 | Mate primitives: point-to-plane (1 trans), point-to-line (2 trans), perpendicular (1 rot), parallel axis (2 rot), line-to-plane (1 trans + 1 rot) | R | `c_about_mate_primitives` | **Built** |
@@ -57,6 +57,13 @@ Built: joint friction (`motion/friction.py`, page `sldworks/HIDD_DVE_MATEANALYSI
 way joint loads turn into friction is an own choice from statics, written at the top of the file. With rigid contact in the study joints truly stick; otherwise a held joint creeps slower than 0.1 mm/s at the pin or guide surface.
 Friction in redundant joints is not reliable, and the program says so. Friction during an impact is left out. Friction is part of the reported joint reaction and of the exported loads, and is also listed separately.
 
+Own choices (pages `HIDD_DVE_SIM_SPRINGS`, `HIDD_DVE_SIM_DAMPERS`, `HIDD_DVE_SIM_FORCE`, `t_hinge_mates`, `c_Rigid_Groups`):
+- The help writes the spring force as -K (X - X0)^n. For even n that would push away from the free length on one side; here the force always acts back towards it.
+- An action-reaction force acts along the line between its two points (positive pushes apart), so the pair has no moment. The help does not state the direction rule.
+- Joint limits are rigid stops with a bounce value. A study with limits uses the solver for rigid contact; bushings and elastic contact are refused there. The load of a stop is part of the joint load. For an angle stop, the impact speed
+  is taken at the radius of gyration about the axis. A motor that drives a joint past its limit stops the calculation with a message.
+- A free angle is counted from the position drawn.
+
 ## 4. Redundant constraints (`c_Redundant_Mates_SWMotion`, `c_Bushings_sw_motion`, `c_redundant_mate_force_results`)
 - Solver treats parts as infinitely stiff; extra constraints on one DOF are redundant.
 - Solver removes redundant mates automatically; reaction force at the removed mate is then zero. Help states automatic handling "can yield erroneous results".
@@ -74,12 +81,12 @@ Status: automatic handling, the warning, mate primitives and bushings (single jo
 | Motor relative to a chosen component | R | same | **Built** |
 | Motors are kinematic drivers, not force-limited; motor strength independent of mass | R | same | **Built** |
 | Power consumption of motors | R | results list | **Built** |
-| Force and torque: linear force, torque; action-only or action-reaction; point of application, direction, reference part | R | `HIDD_DVE_SIM_FORCE` | **Partly**: action only, direction fixed in space or on the part; no action-reaction pair, no other reference part |
+| Force and torque: linear force, torque; action-only or action-reaction; point of application, direction, reference part | R | `HIDD_DVE_SIM_FORCE` | **Built** (action only or action-reaction; direction fixed in space, on the part or on another part) |
 | Force profiles: constant, step (initial, final, start, end time), harmonic (amplitude, frequency, average, phase), segments, data points, expression, function file | R | same | **Partly**: all except function files |
-| Gravity: one per study, direction by face/edge/axis, numeric value, default standard gravity | R | `HIDD_DVE_SIM_GRAVITY` | **Partly**: along the X, Y or Z axis, any value; no direction from a face or edge |
-| Linear spring: constant, exponent, free length, force between two points, optional damper | R | `HIDD_DVE_SIM_SPRINGS` | **Partly**: the exponent is in the solver, not in the window |
-| Torsional spring: constant, exponent, free angle, second part optional (ground) | R | same, `t_creating_torsional_springs_dampers` | **Not built** (the solver has it, a study cannot use it yet) |
-| Linear and torsional damper: constant, exponent | R | `HIDD_DVE_SIM_DAMPERS` | **Partly**: linear yes (exponent not in the window), torsional no |
+| Gravity: one per study, direction by face/edge/axis, numeric value, default standard gravity | R | `HIDD_DVE_SIM_GRAVITY` | **Built** (any direction, typed or picked from a face) |
+| Linear spring: constant, exponent, free length, force between two points, optional damper | R | `HIDD_DVE_SIM_SPRINGS` | **Built** |
+| Torsional spring: constant, exponent, free angle, second part optional (ground) | R | same, `t_creating_torsional_springs_dampers` | **Built** (full turns counted) |
+| Linear and torsional damper: constant, exponent | R | `HIDD_DVE_SIM_DAMPERS` | **Partly**: exponents 1 to 4; negative ones are refused because the force at standstill would be infinite |
 | Spring display (coil diameter, coils, wire diameter) | R+ | UI only | **Not built** |
 | Initial velocity (linear and angular) | R | `c_displace_velocity_accel_plots` | **Built** |
 | Function Builder; expressions of time, cycle angle and results; supported functions (ABS, SIN, COS, ATAN2, BISTOP, IMPACT, IF, MAX, MIN, MOD, CHEBY, FORCOS, FORSIN, HAVSIN, ...; list read only up to MOD, remainder unread) | R | `c_Supported_Functions_SWMotion`, `r_expressions_functions_forces_motions` | **Partly**: expressions of time; not of results, no BISTOP, IMPACT, CHEBY and similar names |
@@ -97,7 +104,7 @@ function files, custom segment types, event-based servo motors.
 Built: rigid contact without penetration (standard) and the elastic law of the help (optional); see ENGINE.md.
 | Feature | Scope | Note | Status |
 |---|---|---|---|
-| 3D solid body contact; pairs from a selection set, or two contact groups (pairs = n1 x n2, within-group ignored) | R+ | Needs mesh or analytic geometry collision | **Partly**: a list of parts; two groups are in the solver, not in the window |
+| 3D solid body contact; pairs from a selection set, or two contact groups (pairs = n1 x n2, within-group ignored) | R+ | Needs mesh or analytic geometry collision | **Built** (all listed parts, or two groups) |
 | "Use Precise Contact" (analytic surfaces) versus polygon approximation; 3D contact resolution, accuracy settings | R+ | `HIDD_MOTION_STUDY_PROPERTIES` | **Not built**: curved faces are triangles within 0.02 mm |
 | Material-pair based elastic and friction properties (order independent, e.g. rubber-steel) | R | needs a material table; the help's table values not read (**?**) | **Not built** |
 | Impact model: Fn = k g^e + STEP(g, 0, 0, dmax, cmax) dg/dt (stiffness, exponent, max damping, penetration) | R | `HIDD_DVE_SIM_3DCONTACT` | **Built** (elastic contact) |

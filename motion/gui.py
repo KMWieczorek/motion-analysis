@@ -15,7 +15,7 @@ from matplotlib.figure import Figure
 
 from . import crashlog
 from .core import quat_to_mat
-from .dialogs import JointDialog, CouplingDialog, BushingDialog, SpringDialog, ForceDialog, ContactDialog, GravityDialog, PartDialog, EventDialog, CollisionDialog
+from .dialogs import JointDialog, CouplingDialog, BushingDialog, SpringDialog, ForceDialog, ContactDialog, GravityDialog, GroupDialog, PartDialog, EventDialog, CollisionDialog
 from .engine import NativeEngine, Engine
 from .loads import export_loads
 from .project import Project
@@ -91,6 +91,7 @@ class MainWindow(W.QMainWindow):
         self.a_spring = self._act(tb, "Add spring / damper", self.add_spring, "act_add_spring")
         self.a_force = self._act(tb, "Add force / torque", self.add_force, "act_add_force")
         self.a_contact = self._act(tb, "Add contact", self.add_contact, "act_add_contact", "Let parts push on each other, with friction")
+        self.a_group = self._act(tb, "Rigid group", self.add_group, "act_add_group", "Let several parts move as one")
         self.a_event = self._act(tb, "Add event", self.add_event, "act_add_event", "Switch a motor, force or joint when something happens")
         self.a_grav = self._act(tb, "Gravity", self.set_gravity, "act_gravity")
         tb.addSeparator()
@@ -198,7 +199,7 @@ class MainWindow(W.QMainWindow):
 
     def _update_actions(self):
         has = self.project is not None
-        for a in (self.a_save, self.a_joint, self.a_coup, self.a_spring, self.a_force, self.a_contact, self.a_event, self.a_grav, self.a_dof, self.a_solve): a.setEnabled(has)
+        for a in (self.a_save, self.a_joint, self.a_coup, self.a_spring, self.a_force, self.a_contact, self.a_event, self.a_group, self.a_grav, self.a_dof, self.a_solve): a.setEnabled(has)
         res = has and self.project.result is not None
         for a in (self.a_play, self.a_vec, self.a_coll, self.a_csv, self.a_loads): a.setEnabled(res)
         self.slider.setEnabled(res)
@@ -210,9 +211,13 @@ class MainWindow(W.QMainWindow):
         top = W.QTreeWidgetItem(self.tree, [f"Parts ({len(sc.parts)})"])
         for p in sc.parts:
             it = W.QTreeWidgetItem(top, [f"{p.name}   {p.mass:.4g} kg" + ("   [fixed]" if p.fixed else "")]); it.setData(0, QtCore.Qt.UserRole, ("part", p.name))
+        if sc.groups:
+            gt = W.QTreeWidgetItem(self.tree, [f"Rigid groups ({len(sc.groups)})"])
+            for g in sc.groups: it = W.QTreeWidgetItem(gt, [f"{g.name}: {', '.join(g.members)}"]); it.setData(0, QtCore.Qt.UserRole, ("group", g.name))
+        to = {m: g.name for g in sc.groups for m in g.members}
         jt = W.QTreeWidgetItem(self.tree, [f"Joints ({len(sc.joints)})"])
         for j in sc.joints:
-            lab = f"{j.name}: {j.kind} {j.a} - {j.b}" + (f"  [motor: {j.motor.kind}]" if j.motor else "") + ("  [bushing]" if j.bushing else "") + (f"  [friction {j.friction['mu']:g}]" if j.friction else "")
+            lab = f"{j.name}: {j.kind} {j.a} - {j.b}" + (f"  [motor: {j.motor.kind}]" if j.motor else "") + ("  [bushing]" if j.bushing else "") + (f"  [friction {j.friction['mu']:g}]" if j.friction else "") + ("  [limits]" if j.limits else "") + ("  [ignored: inside a rigid group]" if j.a in to and to[j.a] == to.get(j.b) else "")
             it = W.QTreeWidgetItem(jt, [lab]); it.setData(0, QtCore.Qt.UserRole, ("joint", j.name))
         if sc.couplings:
             ct = W.QTreeWidgetItem(self.tree, [f"Gears, cams, couplings ({len(sc.couplings)})"])
@@ -220,7 +225,7 @@ class MainWindow(W.QMainWindow):
                 it = W.QTreeWidgetItem(ct, [f"{c.name}: {c.kind} {c.joint_a} - {c.joint_b}"]); it.setData(0, QtCore.Qt.UserRole, ("coupling", c.name))
         ft = W.QTreeWidgetItem(self.tree, [f"Forces ({len(sc.forces)})"])
         for f in sc.forces:
-            it = W.QTreeWidgetItem(ft, [f"{f.name} ({f.kind})"]); it.setData(0, QtCore.Qt.UserRole, ("force", f.name))
+            it = W.QTreeWidgetItem(ft, [f"{f.name} ({dict(torsion='torsional spring', applied='action-reaction' if f.params.get('reaction') else 'applied').get(f.kind, f.kind)})"]); it.setData(0, QtCore.Qt.UserRole, ("force", f.name))
         if sc.events:
             et = W.QTreeWidgetItem(self.tree, [f"Events ({len(sc.events)})"])
             for e in sc.events:
@@ -241,17 +246,18 @@ class MainWindow(W.QMainWindow):
             if [c.itemText(k) for k in range(1, c.count())] != self._names(): c.clear(); c.addItems([GROUND] + self._names())
         self._plot_rows()
         if not self.project: return
-        sc = self.project.scene
+        sc = self.project.scene; done = self.project.result; ran = lambda n: done is None or n in done.joint_names          # joints inside a rigid group have no results
         if kind == "part": self.target.addItems([p.name for p in sc.parts])
         elif kind == "energy": self.target.addItems([ALL] + [p.name for p in sc.parts if not p.fixed])
-        elif kind == "joint": self.target.addItems([j.name for j in sc.joints] + [c.name for c in sc.couplings if c.kind in ("gear", "rack")])
-        elif kind == "jointfric": self.target.addItems([j.name for j in sc.joints if j.friction])
-        elif kind == "motion": self.target.addItems([j.name for j in sc.joints if j.kind in MOTOR_JOINTS])
+        elif kind == "joint": self.target.addItems([j.name for j in sc.joints if ran(j.name)] + [c.name for c in sc.couplings if c.kind in ("gear", "rack")])
+        elif kind == "jointfric": self.target.addItems([j.name for j in sc.joints if j.friction and ran(j.name)])
+        elif kind == "stop": self.target.addItems([j.name for j in sc.joints if j.limits and ran(j.name)])
+        elif kind == "motion": self.target.addItems([j.name for j in sc.joints if j.kind in MOTOR_JOINTS and ran(j.name)])
         elif kind == "coupling": self.target.addItems([c.name for c in sc.couplings])
-        elif kind == "motor": self.target.addItems([j.name for j in sc.joints if j.motor])
+        elif kind == "motor": self.target.addItems([j.name for j in sc.joints if j.motor and ran(j.name)])
         elif kind == "contact" and self.project.result is not None:
             for k in self.project.result.contact_force: a, b = k.split(" | "); self.target.addItems([k, f"{b} | {a}"])
-        self.target.setEnabled(kind != "none"); self.comp.setEnabled(kind in ("part", "joint", "contact", "jointfric") and it != "Angle from 3 points"); self.pframe.setEnabled(kind == "joint")
+        self.target.setEnabled(kind != "none"); self.comp.setEnabled(kind in ("part", "joint", "contact", "jointfric", "stop") and it != "Angle from 3 points"); self.pframe.setEnabled(kind == "joint")
 
     def _plot_rows(self, *_):
         it = self.item.currentText(); r = uses_reference(it); ang = it == "Angle from 3 points"; pt = it in KINEMATIC[:3] and self.ref.currentText() != GROUND
@@ -430,6 +436,10 @@ class MainWindow(W.QMainWindow):
         dlg = ContactDialog(self, self._names(), next_name=self._next("Contact", sc.forces))
         if dlg.exec(): sc.forces.append(dlg.result()); self._refresh_tree()
 
+    def add_group(self):
+        sc = self.project.scene; dlg = GroupDialog(self, sc, next_name=self._next("Group", sc.groups))
+        if dlg.exec(): sc.groups.append(dlg.result()); self._refresh_tree()
+
     def add_event(self):
         sc = self.project.scene; dlg = EventDialog(self, sc, next_name=self._next("Event", sc.events))
         if dlg.exec(): sc.events.append(dlg.result()); self._refresh_tree()
@@ -463,7 +473,7 @@ class MainWindow(W.QMainWindow):
     def set_gravity(self):
         sc = self.project.scene
         old = next((f for f in sc.forces if f.kind == "gravity"), None)
-        dlg = GravityDialog(self, old)
+        dlg = GravityDialog(self, old, self.request_pick)
         if dlg.exec():
             sc.forces = [f for f in sc.forces if f.kind != "gravity"] + [dlg.result()]; self._refresh_tree()
 
@@ -495,8 +505,11 @@ class MainWindow(W.QMainWindow):
         elif d[0] == "force":
             k = next(i for i, f in enumerate(sc.forces) if f.name == d[1]); f = sc.forces[k]
             dlg = {"spring": lambda: SpringDialog(self, self._names(), f, self.request_pick), "applied": lambda: ForceDialog(self, self._names(), f),
-                   "contact": lambda: ContactDialog(self, self._names(), f), "gravity": lambda: GravityDialog(self, f)}[f.kind]()
+                   "contact": lambda: ContactDialog(self, self._names(), f), "gravity": lambda: GravityDialog(self, f, self.request_pick), "torsion": lambda: SpringDialog(self, self._names(), f, self.request_pick)}[f.kind]()
             if dlg.exec(): sc.forces[k] = dlg.result(); self._event_names("force", d[1], sc.forces[k].name); self._refresh_tree()
+        elif d[0] == "group":
+            k = next(i for i, g in enumerate(sc.groups) if g.name == d[1]); dlg = GroupDialog(self, sc, sc.groups[k])
+            if dlg.exec(): sc.groups[k] = dlg.result(); self._refresh_tree()
         elif d[0] == "event":
             k = next(i for i, e in enumerate(sc.events) if e.name == d[1]); dlg = EventDialog(self, sc, sc.events[k])
             if dlg.exec(): sc.events[k] = dlg.result(); self._event_names("event", d[1], sc.events[k].name); self._refresh_tree()
@@ -519,6 +532,7 @@ class MainWindow(W.QMainWindow):
             gone += self._event_names("joint", d[1], None)
             if gone: self.statusBar().showMessage("Also removed: " + ", ".join(gone), 10000)
         elif d[0] == "coupling": sc.couplings = [c for c in sc.couplings if c.name != d[1]]
+        elif d[0] == "group": sc.groups = [g for g in sc.groups if g.name != d[1]]
         elif d[0] in ("force", "event"):
             setattr(sc, d[0] + "s", [f for f in getattr(sc, d[0] + "s") if f.name != d[1]]); gone = self._event_names(d[0], d[1], None)
             if gone: self.statusBar().showMessage("Also removed: " + ", ".join(gone), 10000)
@@ -541,7 +555,7 @@ class MainWindow(W.QMainWindow):
             for n in res.notes: txt += "\nNote: " + n
             if res.shared: txt += "\nLoads not determined by rigid body mechanics (one possible split is shown): " + ", ".join(res.shared)
             if res.impacts:
-                txt += f"\nImpacts: {len(res.impacts)}" + "".join(f"\n  t = {x['t']:.4f} s: {x['a']} - {x['b']}, {np.linalg.norm(x['impulse']):.4g} N·s, at {x['speed'] * 1e3:.4g} mm/s" for x in res.impacts[:50])
+                txt += f"\nImpacts: {len(res.impacts)}" + "".join(f"\n  t = {x['t']:.4f} s: {x['a']} - {x['b']}" + (f", stop of '{x['stop']}'" if x.get('stop') else "") + (f", {np.linalg.norm(x['impulse']):.4g} N·s" if np.any(x['impulse']) else f", {np.linalg.norm(x['moment']):.4g} N·m·s") + f", at {x['speed'] * 1e3:.4g} mm/s" for x in res.impacts[:50])
         self.analysis.setText(txt)
 
     # ------------------------------------------------------------------ solve

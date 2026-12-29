@@ -9,9 +9,10 @@ import math
 
 import numpy as np
 
-from .core import Model, Gravity, SpringDamper, AppliedForce, quat_to_mat, quat_from_mat
+from .core import Model, Gravity, SpringDamper, TorsionalSpringDamper, RotCoord, AppliedForce, perpendicular_pair, quat_to_mat, quat_from_mat
 from .loads import part_loads
-from .rigid import simulate_rigid
+from .rigid import JointLimit, simulate_rigid
+from .groups import expand, merge
 from .friction import JointFriction
 from .events import EventRunner, Switched
 from .functions import corners
@@ -63,6 +64,9 @@ class RunResult:
     notes: list = field(default_factory=list)            # warnings for the user
     motor_power: dict = field(default_factory=dict)   # joint name -> (T,) W, effort x relative rate
 
+    solved: object = None                                # the study as calculated, with rigid groups merged into single parts
+    stop_effort: dict = field(default_factory=dict)      # joint name -> {'turn' or 'slide': (T,) torque or force of the stops on part B}
+
     def body(self, name): return self.body_names.index(name)
 
     def point_kinematics(self, name, p_world0):
@@ -88,10 +92,18 @@ class Engine(ABC):
         """progress(t, t_end) -> True to cancel."""
 
 
+def exponents(f, x0):
+    """Checks the exponents of a spring; x0 = stretch or twist at the start."""
+    p = f.params; ke, ce = p.get("k_exp", 1.0), p.get("c_exp", 1.0)
+    if ce <= 0: raise ValueError(f"'{f.name}': a damper with exponent {ce:g} would have an infinite force at standstill")
+    if ke == 0 or (ke < 0 and p.get("k", 0.0) and abs(x0) < 1e-9): raise ValueError(f"'{f.name}': a spring with exponent {ke:g} has an infinite force where it is relaxed; choose another free length or angle")
+
+
 class NativeEngine(Engine):
     name = "native (Lagrange multiplier DAE)"
 
     def build_model(self, scene: Scene) -> Model:
+        scene = self.solved = merge(scene)
         soft = set()
         if scene.flex_mode == "all": soft = {j.name for j in scene.joints}
         elif scene.flex_mode == "redundant":
@@ -104,7 +116,7 @@ class NativeEngine(Engine):
             M.add_body(p.name, p.mass, np.array(p.inertia), r=p.com, v=p.initial_velocity,
                        w=p.initial_angular_velocity, fixed=p.fixed)
         def body(n): return M.ground if n == GROUND else M.body(n)
-        self.joint_map = {}; self.contacts = []; self.rigid = []; self.shapes = {}; self.motors = {}; self.applied = {}; self.events = None; cache = {}
+        self.joint_map = {}; self.contacts = []; self.rigid = []; self.shapes = {}; self.motors = {}; self.applied = {}; self.events = None; cache = {}; self.limits = []
         for j in scene.joints:
             a, b = body(j.a), body(j.b)
             mo = j.motor.function() if j.motor else None
@@ -132,6 +144,7 @@ class NativeEngine(Engine):
             self.joint_map[c.name] = jt
         if not forces: return M
         M.friction = [JointFriction(self.joint_map[j.name], j.friction) for j in scene.joints if j.friction and j.friction.get("mu", 0) > 0]
+        self.limits = [JointLimit(M, self.joint_map[j.name], what, *j.limits[what], j.limits.get("e", 0.0)) for j in scene.joints if j.limits for what in ("turn", "slide") if j.limits.get(what)]
         self.gravity = (0.0, 0.0, 0.0)
         for f in scene.forces:
             p = f.params
@@ -142,13 +155,27 @@ class NativeEngine(Engine):
                 pa, pb = np.array(p["point_a"], float), np.array(p["point_b"], float)
                 L0 = p.get("free_length")
                 if L0 is None: L0 = float(np.linalg.norm(pb - pa))
+                exponents(f, float(np.linalg.norm(pb - pa)) - L0)
                 M.add_force(SpringDamper(a.index, a.local_point(pa), b.index, b.local_point(pb), k=p.get("k", 0.0),
                                          c=p.get("c", 0.0), L0=L0, k_exp=p.get("k_exp", 1.0), c_exp=p.get("c_exp", 1.0)))
+            elif f.kind == "torsion":
+                a, b = body(p["a"]), body(p["b"]); h = np.array(p["axis"], float); n = np.linalg.norm(h)
+                if a is b: raise ValueError(f"torsional spring '{f.name}' needs two different parts")
+                if n == 0: raise ValueError(f"torsional spring '{f.name}' has no axis")
+                exponents(f, -p.get("free_angle", 0.0)); h = h / n; u, w = perpendicular_pair(h); pt = np.array(p["point"], float)
+                x = M._coord(RotCoord(a.index, a.local_vec(h), a.local_vec(u), a.local_vec(w), b.index, b.local_vec(u)))
+                M.add_force(TorsionalSpringDamper(x, a.local_point(pt), b.local_point(pt), p.get("k", 0.0), p.get("c", 0.0), p.get("free_angle", 0.0), p.get("k_exp", 1.0), p.get("c_exp", 1.0)))
             elif f.kind == "applied":
                 b = body(p["part"])
                 fn = force_function(p.get("magnitude", 0.0))
                 if scene.events: fn = self.applied[f.name] = Switched(fn)
-                M.add_force(AppliedForce(b.index, p["direction"], fn, b.local_point(p["point"]), p.get("frame", "world"), p.get("torque", False)))
+                fr = p.get("frame", "world"); re = None
+                if fr == "part": fr = body(p["frame_part"]).index
+                if p.get("reaction"):
+                    rb = body(p["reaction"]); re = (rb.index, rb.local_point(np.array(p.get("reaction_point", p["point"]), float)))
+                    if rb is b: raise ValueError(f"force '{f.name}': action and reaction are on the same part")
+                    if not p.get("torque") and np.linalg.norm(np.array(p.get("reaction_point", p["point"]), float) - np.array(p["point"], float)) < 1e-9: raise ValueError(f"force '{f.name}': the action and reaction points are the same, so the force has no direction")
+                M.add_force(AppliedForce(b.index, p["direction"], fn, b.local_point(p["point"]), fr, p.get("torque", False), re))
             elif f.kind == "contact":
                 from .contact import ContactForce, CollisionShape
                 names = p.get("parts")
@@ -192,7 +219,7 @@ class NativeEngine(Engine):
         return M
 
     def run(self, scene, t_end, dt, progress=None):
-        M = self.build_model(scene)
+        full = scene; M = self.build_model(scene); scene = self.solved
         dof, red = M.dof()
         rep = M.redundancy_report()
         snaps = []
@@ -200,15 +227,18 @@ class NativeEngine(Engine):
             snaps.append([c.snapshot() for c in self.contacts])
             return progress(t, te) if progress else False
         flex = any(j.flex for j in M.joints); hits = None; st = None
-        if self.rigid:
-            if self.contacts: raise ValueError("use either rigid or elastic contact in one study, not both")
-            if flex: raise ValueError("bushings need elastic contact: rigid contact works with rigid joints only")
+        if self.rigid or self.limits:
+            if self.contacts: raise ValueError("use either rigid or elastic contact in one study, not both" if self.rigid else "joint limits are rigid stops and need rigid contact, not elastic contact")
+            if flex: raise ValueError("bushings need elastic contact: rigid contact works with rigid joints only" if self.rigid else "joint limits are rigid stops and do not work together with bushings")
             h = 2.5e-4
             for f in M.forces:                  # short enough for the stiffest spring or damper
                 if isinstance(f, SpringDamper):
                     m = 0.1 * min(M.bodies[b].mass for b in (f.i, f.j) if not M.bodies[b].fixed)
-                    h = min([h] + [0.5 * math.sqrt(m / f.k)] * (f.k > 0) + [0.5 * m / f.c] * (f.c > 0))
-            res, hits, st = simulate_rigid(M, self.shapes, self.rigid, t_end, dt, h, progress, self.events)
+                    h = min([h] + ([0.5 * math.sqrt(m / f.k)] if f.k > 0 else []) + ([0.5 * m / f.c] if f.c > 0 else []))
+                elif isinstance(f, TorsionalSpringDamper):
+                    m = min(float(np.linalg.eigvalsh(M.bodies[b].inertia)[0]) for b in (f.i, f.j) if not M.bodies[b].fixed)
+                    h = min([h] + ([0.5 * math.sqrt(m / f.k)] if f.k > 0 else []) + ([0.5 * m / f.c] if f.c > 0 else []))
+            res, hits, st = simulate_rigid(M, self.shapes, self.rigid, t_end, dt, h, progress, self.events, self.limits)
         elif self.contacts:                     # stiff: implicit integrator, steps short enough not to miss a contact
             res = M.simulate_stiff(t_end, dt, callback=cb, events=self.events, step_limit=lambda S, a, al: min(c.max_step(S, a, al) for c in self.contacts))
         elif M.friction and not flex:
@@ -261,14 +291,17 @@ class NativeEngine(Engine):
             out.averaged = True; z = (np.zeros(3),) * 4
             for pair in dict.fromkeys(tuple(q) for pairs, _ in self.rigid for q in pairs):
                 F1, P1, M1, R1 = (np.array([h.get(pair, z)[k] for h in hits]) for k in range(4)); add(pair, -F1, P1, -M1, -R1)
+            for l in self.limits: out.stop_effort.setdefault(l.jt.name, {})[l.what] = np.array([s.get((l.jt.name, l.what), 0.0) for s in st.stops])
             for x in st.impacts:
                 x = dict(x); x["a"], x["b"] = names[x.pop("i")], names[x.pop("j")]; out.impacts.append(x)
         nb = [names[b.index] for b in M.bodies]; sh = st.shared if st is not None else [M.shared_load(res.frames[0].S)] * T
         for k, (js, ps) in enumerate(sh[:T]):
-            for key in js + [f"{nb[a]} | {nb[b]}" for a, b in ps]: out.shared.setdefault(key, np.zeros(T, bool))[k] = True
+            for key in js + [f"{nb[p[0]]} | {nb[p[1]]}" if len(p) == 2 else p[2] for p in ps]: out.shared.setdefault(key, np.zeros(T, bool))[k] = True
         bad = [jf.jt.name for jf in M.friction if jf.jt.name in rep or jf.jt.name in out.shared]
         if bad: out.notes.append("friction in " + ", ".join(f"'{b}'" for b in bad) + ": rigid parts do not determine how the load is shared between these joints, so this friction is not reliable. Use bushings or remove redundant joints.")
-        out.loads = part_loads(M, res, scene, self.joint_map, out)
+        out.loads = part_loads(M, res, scene, self.joint_map, out); out.solved = scene
+        out.notes = getattr(scene, "group_notes", []) + out.notes
+        if scene is not full: expand(out, full, scene)
         if res.cancelled: out.warnings.append("Calculation cancelled; results end early.")
         if res.initial_residual > 1e-4:
             out.warnings.append(f"Joints did not match the CAD pose (max initial error {res.initial_residual*1e3:.3g} mm); parts were moved to satisfy them.")

@@ -8,7 +8,8 @@ the part. The part can therefore be analysed exactly where it is drawn, at any t
 
 | Field | Meaning |
 |---|---|
-| `averaged_over_output_step` | true (rigid contact): forces and accelerations are means over one `output_step` centred on the time. false: values at that instant |
+| `averaged_over_output_step` | true (rigid contact): forces and accelerations are means over one `output_step` centred on the time. false: values at that instant. The first output time has only the half step after it. Mean moments are made to fit the mean accelerations, so a turning hinge can show a small moment about its own axis here |
+| `written_by` | optional: `program`, `commit` and `commit_date` of the program that wrote the file, `modified` (true: program files were changed after that commit, null: not known). Files without it are older than 2026-12-29 |
 | `parts[]` | `name`, `fixed`, `density`, `mass`, `centre_of_mass`, `inertia` (about the centre of mass, STEP axes) |
 | `parts[].acceleration`, `angular_acceleration`, `angular_velocity` | of the centre of mass and the part |
 | `parts[].gravity` | gravity vector in part axes |
@@ -16,7 +17,8 @@ the part. The part can therefore be analysed exactly where it is drawn, at any t
 | `loads[].active` | false: no load at that time (`point` is then 0 and has no meaning) |
 | `loads[].not_unique` | true: rigid body mechanics does not fix this load, for example two hinges in line. The values are one possible split |
 | `max_unbalanced_force`, `max_unbalanced_moment` | check: largest rest of loads + gravity - inertia over time. Should be small against the loads |
-| `impacts[]` | rigid impacts, NOT included in any force |
+| `parts[].members` | only for a rigid group: the parts it is made of. The group is listed as one part, because the loads between its members are not calculated. `density` is then 0 |
+| `impacts[]` | rigid impacts, NOT included in any force. `joint_stop`: name of the joint whose stop was hit; for an angle stop the impulse is 0 and `moment_impulse_on_b_world` holds the impact |
 
 **Using it for a moving part.** Apply the loads at their points, gravity as a body force, and the inertia load at every point x of the part:
 `-density * (a + alpha x (x - c) + w x (w x (x - c)))` with c = `centre_of_mass`. The part is then in balance, and supports only have to stop it

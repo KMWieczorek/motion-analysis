@@ -16,6 +16,7 @@ SPECIAL = {
     "Yaw / pitch / roll": ("Yaw (1st, about Z)", "Pitch (2nd, about -Y)", "Roll (3rd, about X)"),
     "Bryant angles": ("Angle 1 (about X)", "Angle 2 (about Y)", "Angle 3 (about Z)"),
     "Rodrigues parameters": ("Parameter 1", "Parameter 2", "Parameter 3"),
+    "Joint stop force / torque": ("Angle", "Travel"),
     "Projection angles": ("About X axis", "About Y axis", "About Z axis"),
 }
 KINEMATIC = ("Position of point", "Linear velocity", "Linear acceleration", "Angular velocity", "Angular acceleration")
@@ -23,7 +24,7 @@ ENERGY = ("Translational kinetic energy", "Angular kinetic energy", "Total kinet
 
 
 def components(name): return SPECIAL.get(name, COMPONENTS)
-def uses_reference(name): return name in KINEMATIC or name in list(SPECIAL)[2:] or name == "Angle from 3 points"
+def uses_reference(name): return name in KINEMATIC or (name in list(SPECIAL)[2:] and name != "Joint stop force / torque") or name == "Angle from 3 points"
 
 # category -> list of (name, target kind, unit label, scale from SI)
 CATALOG = {
@@ -44,6 +45,7 @@ CATALOG = {
         ("Contact friction force", "contact", "N", 1.0),
         ("Joint friction force", "jointfric", "N", 1.0),
         ("Joint friction moment", "jointfric", "N·m", 1.0),
+        ("Joint stop force / torque", "stop", "N or N·m", 1.0),
         ("Gear, rack or coupling load", "coupling", "N or N·m", 1.0),
     ],
     "Momentum / Energy / Power": [
@@ -151,6 +153,9 @@ def evaluate(res: RunResult, project, category: str, name: str, target: str, com
         if name == "Reaction force": y = res.joint_force[:, k] if frame == "world" else res.joint_force_local[:, k]
         else: y = res.joint_moment[:, k] if frame == "world" else res.joint_moment_local[:, k]
         return t, _comp(y, comp), f"{lab} [{target}] ({unit})"
+    if entry[1] == "stop":
+        s = res.stop_effort.get(target, {}); k = "slide" if "slide" in s and (comp == "Travel" or "turn" not in s) else "turn"
+        return t, s[k], f"{lab} [{target}] ({'N' if k == 'slide' else 'N·m'})"
     if entry[1] == "jointfric":
         return t, _comp((res.friction_force if name.endswith("force") else res.friction_moment)[target], comp), f"{lab} [{target}] ({unit})"
     if entry[1] == "contact":                               # target 'A | B': force on A from B

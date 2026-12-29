@@ -13,6 +13,7 @@ JOINT_KINDS = ("revolute", "prismatic", "cylindrical", "spherical", "fixed", "un
                "inplane", "inline", "parallel", "perpendicular")
 MOTOR_JOINTS = ("revolute", "prismatic", "cylindrical", "screw")          # rotation, except prismatic
 COUPLING_KINDS = ("gear", "rack", "ratio", "cam")
+LIMITS = {"revolute": ("turn",), "screw": ("turn",), "prismatic": ("slide",), "cylindrical": ("turn", "slide")}
 BUSHING = {"kt": 1e7, "ct": 2e4, "kr": 1e4, "cr": 100.0}                   # N/m, N s/m, N m/rad, N m s/rad; own choice, not from a source
 MOTOR_KINDS = ("constant", "oscillating", "distance", "segments", "data", "expression")
 FORCE_PROFILES = ("constant", "step", "harmonic", "segments", "data", "expression")
@@ -82,6 +83,7 @@ class JointDef:
     lead: float = 0.0                   # screw: advance per turn (m), positive = right-hand thread
     bushing: dict | None = None         # kt, ct, kr, cr: flexible joint
     friction: dict | None = None        # mu and the dimensions in friction.FIELDS (m)
+    limits: dict | None = None          # turn: [lo, hi] (rad), slide: [lo, hi] (m), from the start pose, None = open; e: bounce. See LIMITS
 
 
 @dataclass
@@ -105,11 +107,13 @@ class CouplingDef:
 @dataclass
 class ForceDef:
     name: str
-    kind: str                           # 'gravity', 'spring', 'applied', 'contact'
+    kind: str                           # 'gravity', 'spring', 'torsion', 'applied', 'contact'
     params: dict = field(default_factory=dict)
     # gravity: g=[gx,gy,gz]
     # spring: a, point_a, b, point_b (world at t0), k, c, free_length (None -> initial length), k_exp, c_exp
-    # applied: part, point, direction, magnitude (number or dict, see force_function), torque(bool), frame
+    # torsion: a, b, point, axis (fixed on a), k (N m/rad^k_exp), c, free_angle (rad, turned from the start pose), k_exp, c_exp
+    # applied: part, point, direction, magnitude (number or dict, see force_function), torque(bool), frame ('world', 'body', 'part': frame_part);
+    #          reaction, reaction_point: part (or ground) that gets the opposite load. A force then acts along the line between the two points
     # contact: parts (list of names) or group_a / group_b, k, exp, cmax, dmax, mu_s, mu_d, v_s, v_d
 
 
@@ -126,6 +130,13 @@ class EventDef:
 
 
 @dataclass
+class GroupDef:
+    """Parts that move as one, see groups.py."""
+    name: str
+    members: list = field(default_factory=list)
+
+
+@dataclass
 class Scene:
     step_path: str = ""
     parts: list[PartDef] = field(default_factory=list)
@@ -137,6 +148,7 @@ class Scene:
     flex_mode: str = "off"               # 'off', 'redundant' or 'all': which joints become bushings
     flex: dict = field(default_factory=lambda: dict(BUSHING))
     events: list[EventDef] = field(default_factory=list)
+    groups: list[GroupDef] = field(default_factory=list)
     collision: dict = field(default_factory=dict)   # part name -> {'v','f'} closed mesh, world axes at t0, origin at COM. Rebuilt from CAD, not saved.
 
     def joint(self, name): return next(j for j in self.joints if j.name == name)
@@ -154,7 +166,7 @@ class Scene:
     def from_json(text):
         d = json.loads(text)
         sc = Scene(d["step_path"], [PartDef(**p) for p in d["parts"]], [], [ForceDef(**f) for f in d["forces"]], d["t_end"], d["dt"],
-                   [CouplingDef(**c) for c in d.get("couplings", [])], d.get("flex_mode", "off"), d.get("flex", dict(BUSHING)), [EventDef(**e) for e in d.get("events", [])])
+                   [CouplingDef(**c) for c in d.get("couplings", [])], d.get("flex_mode", "off"), d.get("flex", dict(BUSHING)), [EventDef(**e) for e in d.get("events", [])], [GroupDef(**g) for g in d.get("groups", [])])
         for j in d["joints"]:
             m = j.pop("motor")
             sc.joints.append(JointDef(**j, motor=MotorDef(**m) if m else None))

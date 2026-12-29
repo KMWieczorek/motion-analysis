@@ -417,6 +417,8 @@ class SpringDamper(Force):
         F[self.j] += f; T[self.j] += cross(b, f)
         F[self.i] -= f; T[self.i] -= cross(a, f)
 
+    def ends(self): return [(self.i, self.si), (self.j, self.sj)]
+
 
 class Compiled:
     """The joint equations of a list of constraints, evaluated by the compiled code in fast.py. Other kinds of constraint are left in `rest`."""
@@ -467,37 +469,47 @@ class FlexibleJoint(Force):
 
 
 class TorsionalSpringDamper(Force):
-    """Torsion spring/damper about an axis fixed on body i (j = None -> ground-fixed second end).
-    Angle measured with reference vectors f (on i) and fj (on j); valid for |angle| < pi."""
+    """Torsion spring and damper between bodies i and j about an axis fixed on body i. coord: RotCoord, the angle turned since the start pose,
+    full turns included. Torque on j about the axis = -(k (angle - theta0)^ke + c rate^ce), always against the sign of the base."""
 
-    def __init__(self, i, f, g, j, fj, k=0.0, c=0.0, theta0=0.0):
-        self.i, self.f, self.g, self.j, self.fj, self.k, self.c, self.th0 = i, np.asarray(f, float), np.asarray(g, float), j, np.asarray(fj, float), k, c, theta0
+    def __init__(self, coord, si, sj, k=0.0, c=0.0, theta0=0.0, k_exp=1.0, c_exp=1.0):
+        self.x, self.i, self.j, self.si, self.sj, self.k, self.c, self.th0, self.ke, self.ce = coord, coord.i, coord.j, si, sj, k, c, theta0, k_exp, c_exp
 
     def apply(self, S, t, F, T, model):
-        Fi, Gi = S.A[self.i] @ self.f, S.A[self.i] @ self.g
-        fj = S.A[self.j] @ self.fj
-        th = np.arctan2(fj @ Gi, fj @ Fi)
-        h = cross(Fi, Gi)
-        thd = (S.w[self.j] - S.w[self.i]) @ h
-        tq = -(self.k * (th - self.th0) + self.c * thd) * h      # torque on j
+        a = self.x.value(S) - self.th0; w = self.x.rate(S)
+        tq = -(self.k * np.sign(a) * abs(a) ** self.ke + self.c * np.sign(w) * abs(w) ** self.ce) * (S.A[self.i] @ self.x.h)
         T[self.j] += tq; T[self.i] -= tq
+
+    def ends(self): return [(self.i, self.si), (self.j, self.sj)]
 
 
 class AppliedForce(Force):
     """Force (or torque) on a body: constant/time function times a direction.
-    frame: 'world' or 'body'. torque=True applies a pure moment."""
+    frame: 'world', 'body' or the index of the body the direction is fixed to. torque=True applies a pure moment.
+    reaction: (body index, local point) that gets the opposite load. A force then acts along the line from the reaction point to the
+    point of application (positive pushes the two apart), so that the pair has no moment; a torque keeps its direction."""
 
-    def __init__(self, body, direction, func: Function, point_local=(0, 0, 0), frame="world", torque=False):
+    def __init__(self, body, direction, func: Function, point_local=(0, 0, 0), frame="world", torque=False, reaction=None):
         self.b, self.d, self.f = body, np.asarray(direction, float), as_function(func)
-        self.s, self.frame, self.torque = np.asarray(point_local, float), frame, torque
+        self.s, self.frame, self.torque, self.re = np.asarray(point_local, float), body if frame == "body" else frame, torque, reaction
 
     def apply(self, S, t, F, T, model):
-        d = S.A[self.b] @ self.d if self.frame == "body" else self.d
+        a = S.A[self.b] @ self.s
+        if self.re: rb, rs = self.re; ra = S.A[rb] @ rs
+        if self.re and not self.torque:
+            d = S.r[self.b] + a - S.r[rb] - ra; L = np.linalg.norm(d)
+            if L < 1e-9: raise RuntimeError(f"action-reaction force on '{model.bodies[self.b].name}': its two points meet at t = {t:.4g} s, so it has no direction")
+            d = d / L
+        else: d = self.d if self.frame == "world" else S.A[self.frame] @ self.d
         val = self.f.value(t) * d
         if self.torque:
             T[self.b] += val
+            if self.re: T[rb] -= val
         else:
-            F[self.b] += val; T[self.b] += cross(S.A[self.b] @ self.s, val)
+            F[self.b] += val; T[self.b] += cross(a, val)
+            if self.re: F[rb] -= val; T[rb] -= cross(ra, val)
+
+    def ends(self): return [(self.b, self.s)] + ([self.re] if self.re else [])
 
 
 # ---------------------------------------------------------------- model
@@ -1018,6 +1030,8 @@ class Frame:
     off: frozenset = frozenset()
     friction: dict = field(default_factory=dict)      # joint name -> (point, force, moment about the point) on body j
     mean: dict | None = None    # averaged runs: id(constraint) or joint name (friction) -> [(body, mean force and moment about its centre of mass)]
+    joint_mean: dict | None = None      # averaged runs: joint name -> mean (force, moment about the moving joint point) on body j in world axes, then both in joint axes
+    mean_forces: list | None = None      # averaged runs: per entry of model.forces (force, moment about the centre of mass) on every body
 
     def acting(self, c, S, lam):
         """Force and moment about the centre of mass on every body constraint c acts on."""
@@ -1083,6 +1097,9 @@ class Result:
         m = self.model
         Fs, Ms = [], []
         for fr in self.frames:
+            if fr.joint_mean is not None:                         # averaged step by step, so that turning during an output step does no harm
+                x = fr.joint_mean.get(joint.name, np.zeros(12)); x = x[6:] if frame == "joint" and joint.axis_i is not None else x[:6]
+                Fs.append(x[:3]); Ms.append(np.zeros(3) if joint.kind in ("gear", "rack") else x[3:]); continue
             Ft = np.zeros(3); Tt = np.zeros(3)
             soft = dict(zip(map(id, joint.flex.cs), joint.flex.lam(fr.S, fr.t))) if joint.flex else {}
             for c in joint.constraints:

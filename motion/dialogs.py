@@ -9,10 +9,11 @@ from PySide6.QtCore import QTimer, Signal
 from PySide6 import QtCore, QtWidgets as W
 
 from .events import SHAPES
+from .engine import exponents
 from .friction import FIELDS, JointFriction
 from .functions import SEGMENTS
 from .interference import Checker
-from .scene import EventDef, JointDef, MotorDef, ForceDef, CouplingDef, GROUND, JOINT_KINDS, MOTOR_JOINTS, COUPLING_KINDS, BUSHING, MOTOR_KINDS, QUANTITIES, FORCE_PROFILES, force_function
+from .scene import LIMITS, EventDef, GroupDef, JointDef, MotorDef, ForceDef, CouplingDef, GROUND, JOINT_KINDS, MOTOR_JOINTS, COUPLING_KINDS, BUSHING, MOTOR_KINDS, QUANTITIES, FORCE_PROFILES, force_function
 
 
 def _spin(lo=-1e9, hi=1e9, val=0.0, dec=6, suffix=""):
@@ -77,12 +78,62 @@ class FrictionBox(W.QGroupBox):
 
     def show_for(self, kind):
         on = kind in FIELDS; self.setVisible(on)
+        for w in self.findChildren(W.QWidget): w.setVisible(self.isChecked())
         for k, w in self.w.items():
-            self.f.setRowVisible(w, on and k in FIELDS[kind])
+            self.f.setRowVisible(w, self.isChecked() and on and k in FIELDS[kind])
             if on and k in FIELDS[kind]: self.f.labelForField(w).setText(self.LABEL[k][kind])
         for w in self.findChildren(W.QWidget): w.setEnabled(self.isChecked())
 
     def get(self, kind): return {"mu": self.mu.value(), **{k: self.w[k].value() * 1e-3 for k in FIELDS[kind]}} if self.isChecked() and kind in FIELDS else None
+
+
+class LimitBox(W.QGroupBox):
+    """Rigid stops of a joint, measured from the position drawn."""
+    LABEL = {("turn", 0): ("Smallest angle", " deg"), ("turn", 1): ("Largest angle", " deg"), ("slide", 0): ("Smallest travel", " mm"), ("slide", 1): ("Largest travel", " mm")}
+
+    def __init__(self, vals=None):
+        super().__init__("Limits of this joint"); self.setCheckable(True); self.setObjectName("limit_group"); self.f = W.QFormLayout(self); v = vals or {}; self.w = {}
+        for (k, i), (lab, suf) in self.LABEL.items():
+            x = (v.get(k) or [None, None])[i]; h = W.QWidget(); l = W.QHBoxLayout(h); l.setContentsMargins(0, 0, 0, 0); c = W.QCheckBox(); c.setObjectName(f"lim_on_{k}{i}"); s = _spin(-1e7, 1e7, 0.0 if x is None else x * self._u(k), 4, suf); s.setObjectName(f"lim_{k}{i}")
+            c.setChecked(x is not None); s.setEnabled(x is not None); c.toggled.connect(s.setEnabled); l.addWidget(c); l.addWidget(s, 1); self.f.addRow(lab, h); self.w[k, i] = (h, c, s)
+        self.e = _spin(0, 1, v.get("e", 0.0), 3); self.e.setObjectName("lim_e"); self.f.addRow("Bounce (0 to 1)", self.e)
+        n = W.QLabel("Measured from the position drawn. The stops are rigid: hitting one is reported as an impact. Needs rigid joints and, if there is contact, rigid contact."); n.setWordWrap(True); self.f.addRow(n); self.setChecked(bool(vals))
+
+    @staticmethod
+    def _u(k): return math.degrees(1) if k == "turn" else 1e3
+
+    def show_for(self, kind):
+        self.setVisible(kind in LIMITS)
+        for w in self.findChildren(W.QWidget): w.setVisible(self.isChecked())
+        for (k, i), (h, c, s) in self.w.items():
+            self.f.setRowVisible(h, self.isChecked() and k in LIMITS.get(kind, ())); s.setEnabled(self.isChecked() and c.isChecked())
+
+    def get(self, kind):
+        if not self.isChecked() or kind not in LIMITS: return None
+        out = {k: x for k in LIMITS[kind] for x in [[self.w[k, i][2].value() / self._u(k) if self.w[k, i][1].isChecked() else None for i in (0, 1)]] if x != [None, None]}
+        return {**out, "e": self.e.value()} if out else None
+
+
+class GroupDialog(W.QDialog):
+    """Parts that move as one."""
+    def __init__(self, parent, scene, group=None, next_name="Group1"):
+        super().__init__(parent); self.setWindowTitle("Rigid group"); self.setObjectName("GroupDialog"); f = W.QFormLayout(self); self.sc, self.old = scene, group
+        self.name = W.QLineEdit(group.name if group else next_name); box = W.QWidget(); bl = W.QVBoxLayout(box); bl.setContentsMargins(4, 4, 4, 4); self.checks = {}; self.err = W.QLabel()
+        other = {m: g.name for g in scene.groups if g is not group for m in g.members}
+        for p in scene.parts:
+            n = p.name; c = W.QCheckBox(n + (f"   (in {other[n]})" if n in other else "")); c.setObjectName(f"group_part_{n}"); c.setEnabled(n not in other); c.setChecked(bool(group) and n in group.members); c.toggled.connect(lambda _: self.err.clear()); bl.addWidget(c); self.checks[n] = c
+        sa = W.QScrollArea(); sa.setWidget(box); sa.setWidgetResizable(True); sa.setMinimumHeight(140); f.addRow("Name", self.name); f.addRow("Parts that move as one", sa)
+        n = W.QLabel("Joints between these parts are ignored. The group is fixed if one of its parts is fixed. Loads are reported for the group as a whole."); n.setWordWrap(True); f.addRow(n)
+        self.err.setObjectName("group_error"); self.err.setWordWrap(True); self.err.setStyleSheet("color:#ff8a80"); f.addRow(self.err)
+        bb = W.QDialogButtonBox(W.QDialogButtonBox.Ok | W.QDialogButtonBox.Cancel); bb.accepted.connect(self._ok); bb.rejected.connect(self.reject); f.addRow(bb)
+
+    def _ok(self):
+        g = self.result()
+        if len(g.members) < 2: self.err.setText("Tick at least two parts."); return
+        if g.name in [p.name for p in self.sc.parts] + [x.name for x in self.sc.groups if x is not self.old] + [GROUND]: self.err.setText("This name is already used."); return
+        self.accept()
+
+    def result(self): return GroupDef(self.name.text().strip() or "Group", [n for n, c in self.checks.items() if c.isChecked()])
 
 
 class BushingDialog(W.QDialog):
@@ -195,7 +246,9 @@ class JointDialog(W.QDialog):
         self.err = W.QLabel(); self.err.setWordWrap(True); self.err.setObjectName("joint_error"); self.err.setStyleSheet("color:#ff8a80")
         self.fric = FrictionBox(joint.friction if joint else None); self.fric.setObjectName("friction_group"); self.fric.toggled.connect(self._refresh)
         for w in (self.fric.mu, *self.fric.w.values()): w.valueChanged.connect(lambda _: self.err.clear())
-        f.addRow(self.mbox); f.addRow(self.bush); f.addRow(self.fric); f.addRow(self.err); self.bush.toggled.connect(self._refresh)
+        self.lim = LimitBox(joint.limits if joint else None); self.lim.toggled.connect(self._refresh)
+        for _, c, s in self.lim.w.values(): c.toggled.connect(lambda _: self.err.clear()); s.valueChanged.connect(lambda _: self.err.clear())
+        f.addRow(self.mbox); f.addRow(self.bush); f.addRow(self.fric); f.addRow(self.lim); f.addRow(self.err); self.bush.toggled.connect(self._refresh)
         bb = W.QDialogButtonBox(W.QDialogButtonBox.Ok | W.QDialogButtonBox.Cancel); bb.accepted.connect(self._ok); bb.rejected.connect(self.reject)
         f.addRow(bb)
         self.prof.seg.changed.connect(self.err.clear)
@@ -215,7 +268,7 @@ class JointDialog(W.QDialog):
         for w in (self.axis2, self.axis2_l): w.setVisible(kd in ("universal", "perpendicular"))
         for w in (self.lead, self.lead_l): w.setVisible(kd == "screw")
         for w in self.bush.findChildren(W.QWidget): w.setVisible(self.bush.isChecked())
-        self.fric.show_for(kd)
+        self.fric.show_for(kd); self.lim.show_for(kd)
         self.mbox.setEnabled(can)
         if not can: self.mbox.setChecked(False)
         k = self.mkind.currentText()
@@ -236,6 +289,10 @@ class JointDialog(W.QDialog):
             if m: m.function().value(0.0)
             j = self.result()
             if j.friction: JointFriction(j, j.friction)
+            for k in ("turn", "slide"):
+                lo, hi = (j.limits or {}).get(k) or (None, None); lo, hi = -math.inf if lo is None else lo, math.inf if hi is None else hi
+                if not lo <= 0 <= hi or lo >= hi: raise ValueError("the position drawn (0) must lie between the limits")
+            if j.limits and j.bushing: raise ValueError("limits do not work together with a bushing")
         except Exception as ex: self.err.setText(f"Not usable: {ex}"); return
         self.accept()
 
@@ -276,7 +333,7 @@ class JointDialog(W.QDialog):
         return JointDef(self.name.text().strip() or "Joint", self.kind.currentText(), self.a.currentText(), self.b.currentText(),
                         (np.array(self.point.get()) * 1e-3).tolist(), (ax / np.linalg.norm(ax)).tolist() if np.linalg.norm(ax) else [0, 0, 1], motor,
                         self.axis2.get() if self.kind.currentText() in ("universal", "perpendicular") else None,
-                        self.lead.value() * 1e-3 if self.kind.currentText() == "screw" else 0.0, self.bush.get() if self.bush.isChecked() else None, self.fric.get(self.kind.currentText()))
+                        self.lead.value() * 1e-3 if self.kind.currentText() == "screw" else 0.0, self.bush.get() if self.bush.isChecked() else None, self.fric.get(self.kind.currentText()), self.lim.get(self.kind.currentText()))
 
 
 class CouplingDialog(W.QDialog):
@@ -371,44 +428,73 @@ class CouplingDialog(W.QDialog):
 
 
 class SpringDialog(W.QDialog):
+    """Linear or torsional spring and damper. Units with an exponent n: N/mm^n, N·m/deg^n."""
     def __init__(self, parent, part_names, force: ForceDef | None = None, request_pick=None, next_name="Spring1"):
         super().__init__(parent); self.setWindowTitle("Spring / damper"); self.setObjectName("SpringDialog")
-        self.request_pick = request_pick
-        f = W.QFormLayout(self)
+        self.request_pick = request_pick; f = self.form = W.QFormLayout(self)
         self.name = W.QLineEdit(force.name if force else next_name)
+        self.type = W.QComboBox(); self.type.setObjectName("spring_type"); self.type.addItems(["Linear", "Torsional"])
         self.a = W.QComboBox(); self.a.addItems([GROUND] + part_names); self.b = W.QComboBox(); self.b.addItems([GROUND] + part_names)
-        self.pa = Vec3(name="pa", suffix=" mm"); self.pb = Vec3(name="pb", suffix=" mm")
-        self.k = _spin(0, 1e12, 100.0, 4, " N/mm"); self.c = _spin(0, 1e12, 0.0, 4, " N·s/mm")
-        self.k.setObjectName("spring_k"); self.c.setObjectName("spring_c")
-        self.l0 = _spin(0, 1e9, 0.0, 4, " mm"); self.auto = W.QCheckBox("Free length = current distance"); self.auto.setChecked(True)
-        for lab, w in (("Name", self.name), ("Attach to part A", self.a), ("Point on A (world)", self.pa), ("Attach to part B", self.b),
-                       ("Point on B (world)", self.pb), ("Spring constant", self.k), ("Damping constant", self.c), ("", self.auto), ("Free length", self.l0)):
+        self.pa = Vec3(name="pa", suffix=" mm"); self.pb = Vec3(name="pb", suffix=" mm"); self.ax = Vec3((0, 0, 1), name="spring_axis")
+        self.k = _spin(0, 1e12, 100.0, 6); self.c = _spin(0, 1e12, 0.0, 6); self.ke = W.QComboBox(); self.ke.addItems([str(n) for n in (1, 2, 3, 4, -1, -2, -3, -4)]); self.ce = W.QComboBox(); self.ce.addItems(["1", "2", "3", "4"])
+        for w, n in ((self.k, "k"), (self.c, "c"), (self.ke, "k_exp"), (self.ce, "c_exp")): w.setObjectName("spring_" + n)
+        self.l0 = _spin(0, 1e9, 0.0, 4, " mm"); self.auto = W.QCheckBox("Free length = current distance"); self.auto.setChecked(True); self.th = _spin(-1e6, 1e6, 0.0, 4, " deg"); self.th.setObjectName("spring_free_angle")
+        self.pick_a = W.QPushButton("Pick point A on a face…"); self.pick_a.clicked.connect(lambda: self._pick(self.pa)); self.pick_b = W.QPushButton("Pick point B on a face…"); self.pick_b.clicked.connect(lambda: self._pick(self.pb))
+        self.pick_x = W.QPushButton("Pick axis and part B on a face…"); self.pick_x.clicked.connect(lambda: self._pick(self.ax))
+        for lab, w in (("Name", self.name), ("Type", self.type), ("Attach to part A", self.a), ("Point on A (world)", self.pa), ("Axis, fixed on A (world)", self.ax), ("Attach to part B", self.b),
+                       ("Point on B (world)", self.pb), ("Spring constant", self.k), ("Spring exponent", self.ke), ("Damping constant", self.c), ("Damper exponent", self.ce), ("", self.auto), ("Free length", self.l0), ("Free angle", self.th)):
             f.addRow(lab, w)
-        for t, w in (("Pick point A on a face…", self.pa), ("Pick point B on a face…", self.pb)):
-            b = W.QPushButton(t); b.clicked.connect(lambda _=False, w=w: self._pick(w)); f.addRow(b)
-        bb = W.QDialogButtonBox(W.QDialogButtonBox.Ok | W.QDialogButtonBox.Cancel); bb.accepted.connect(self.accept); bb.rejected.connect(self.reject); f.addRow(bb)
+        for b in (self.pick_a, self.pick_b, self.pick_x): f.addRow(b)
+        self.note = W.QLabel("The free angle is where the spring is relaxed, turned from the position drawn (0 = relaxed as drawn). Positive turns part B by the right-hand rule about the axis. Full turns are counted."); self.note.setWordWrap(True); f.addRow(self.note)
+        self.err = W.QLabel(); self.err.setWordWrap(True); self.err.setObjectName("spring_error"); self.err.setStyleSheet("color:#ff8a80"); f.addRow(self.err)
+        bb = W.QDialogButtonBox(W.QDialogButtonBox.Ok | W.QDialogButtonBox.Cancel); bb.accepted.connect(self._ok); bb.rejected.connect(self.reject); f.addRow(bb)
         if force:
-            p = force.params; self.a.setCurrentText(p["a"]); self.b.setCurrentText(p["b"]); self.pa.set(np.array(p["point_a"]) * 1e3); self.pb.set(np.array(p["point_b"]) * 1e3)
-            self.k.setValue(p["k"] * 1e-3); self.c.setValue(p["c"] * 1e-3)
-            self.auto.setChecked(p.get("free_length") is None)
-            if p.get("free_length") is not None: self.l0.setValue(p["free_length"] * 1e3)
+            p = force.params; tors = force.kind == "torsion"; self.type.setCurrentIndex(int(tors)); self.a.setCurrentText(p["a"]); self.b.setCurrentText(p["b"]); ke, ce = p.get("k_exp", 1.0), p.get("c_exp", 1.0)
+            self.ke.setCurrentText(f"{ke:g}"); self.ce.setCurrentText(f"{ce:g}"); u = self._u(); self.k.setValue(p.get("k", 0.0) / u**ke); self.c.setValue(p.get("c", 0.0) / u**ce)
+            if tors: self.pa.set(np.array(p["point"]) * 1e3); self.ax.set(p["axis"]); self.th.setValue(math.degrees(p.get("free_angle", 0.0)))
+            else:
+                self.pa.set(np.array(p["point_a"]) * 1e3); self.pb.set(np.array(p["point_b"]) * 1e3); self.auto.setChecked(p.get("free_length") is None)
+                if p.get("free_length") is not None: self.l0.setValue(p["free_length"] * 1e3)
+        for c in (self.type, self.ke, self.ce): c.currentTextChanged.connect(self._refresh)
+        self.auto.toggled.connect(self._refresh); self._refresh()
+
+    def _tors(self): return self.type.currentIndex() == 1
+    def _u(self): return math.degrees(1) if self._tors() else 1e3                       # display units (deg, mm) per rad or m
+
+    def _refresh(self, *_):
+        self.err.clear(); t = self._tors(); f = self.form
+        for w in (self.pb, self.auto, self.pick_a, self.pick_b): f.setRowVisible(w, not t)
+        f.setRowVisible(self.l0, not t and not self.auto.isChecked())
+        for w in (self.ax, self.th, self.pick_x, self.note): f.setRowVisible(w, t)
+        f.labelForField(self.pa).setText("Point on the axis (world)" if t else "Point on A (world)")
+        for w, e, v in ((self.k, self.ke, ""), (self.c, self.ce, "/s")):
+            n = e.currentText(); x = "" if n == "1" else "^" + n; u = "deg" if t else "mm"; w.setSuffix(f" N{'·m' if t else ''}/" + (f"({u}{v}){x}" if x and v else u + v + x))
+        self.adjustSize()
 
     def _pick(self, vec):
         if self.request_pick:
             self.hide()
             def done(info, part):
                 if info is not None:
-                    vec.set(np.array(info.point) * 1e3)
-                    cb = self.a if vec is self.pa else self.b
+                    (self.pa if vec is self.ax else vec).set(np.array(info.point) * 1e3); cb = self.a if vec is self.pa else self.b
+                    if vec is self.ax: self.ax.set(info.axis)
                     if part: cb.setCurrentText(part)
                 self.show(); self.raise_()
             self.request_pick(done)
 
+    def _ok(self):
+        r = self.result(); p = r.params
+        if p["a"] == p["b"]: self.err.setText("Parts A and B must be different."); return
+        if r.kind == "torsion" and not any(p["axis"]): self.err.setText("The axis has no direction."); return
+        try: exponents(r, -p["free_angle"] if r.kind == "torsion" else (float(np.linalg.norm(np.subtract(p["point_b"], p["point_a"]))) - p["free_length"] if p["free_length"] is not None else 0.0))
+        except ValueError as ex: self.err.setText(str(ex)); return
+        self.accept()
+
     def result(self) -> ForceDef:
-        return ForceDef(self.name.text() or "Spring", "spring", dict(
-            a=self.a.currentText(), b=self.b.currentText(), point_a=(np.array(self.pa.get()) * 1e-3).tolist(),
-            point_b=(np.array(self.pb.get()) * 1e-3).tolist(), k=self.k.value() * 1e3, c=self.c.value() * 1e3,
-            free_length=None if self.auto.isChecked() else self.l0.value() * 1e-3))
+        u = self._u(); ke, ce = float(self.ke.currentText()), float(self.ce.currentText()); m = lambda v: (np.array(v.get()) * 1e-3).tolist()
+        p = dict(a=self.a.currentText(), b=self.b.currentText(), k=self.k.value() * u**ke, c=self.c.value() * u**ce, k_exp=ke, c_exp=ce)
+        if self._tors(): return ForceDef(self.name.text() or "Spring", "torsion", dict(p, point=m(self.pa), axis=self.ax.get(), free_angle=math.radians(self.th.value())))
+        return ForceDef(self.name.text() or "Spring", "spring", dict(p, point_a=m(self.pa), point_b=m(self.pb), free_length=None if self.auto.isChecked() else self.l0.value() * 1e-3))
 
 
 class ForceDialog(W.QDialog):
@@ -420,10 +506,12 @@ class ForceDialog(W.QDialog):
         self.torque = W.QCheckBox("Torque (moment) instead of force")
         self.point = Vec3(name="fpoint", suffix=" mm"); self.dir = Vec3((1, 0, 0), name="fdir")
         self.mag = _spin(val=10.0, suffix=" N or N·m"); self.mag.setObjectName("force_mag")
-        self.frame = W.QComboBox(); self.frame.addItems(["world", "body"])
+        self.frame = W.QComboBox(); self.frame.setObjectName("force_frame"); self.frame.addItems(["world", "this part"] + [f"part {n}" for n in part_names])
+        self.re = W.QComboBox(); self.re.setObjectName("force_reaction"); self.re.addItems(["none (action only)", GROUND] + part_names); self.rp = Vec3(name="rpoint", suffix=" mm")
         for lab, w in (("Name", self.name), ("Part", self.part), ("", self.torque), ("Point of application (world)", self.point),
-                       ("Direction", self.dir), ("Frame", self.frame)):
+                       ("Direction", self.dir), ("Direction fixed to", self.frame), ("Reaction on", self.re), ("Point of reaction (world)", self.rp)):
             f.addRow(lab, w)
+        self.rnote = W.QLabel("The force acts along the line between the two points. Positive pushes the parts apart."); self.rnote.setWordWrap(True); f.addRow(self.rnote)
         self.prof = W.QComboBox(); self.prof.setObjectName("force_profile"); self.prof.addItems(FORCE_PROFILES); f.addRow("Magnitude over time", self.prof); u = " N or N·m"
         self.v = {n: _spin(val=v, suffix=s) for n, v, s in (("initial", 0.0, u), ("final", 10.0, u), ("start", 0.0, " s"), ("end", 1.0, " s"),
                                                             ("amplitude", 10.0, u), ("freq_hz", 1.0, " Hz"), ("average", 0.0, u), ("phase", 0.0, " deg"))}
@@ -434,11 +522,14 @@ class ForceDialog(W.QDialog):
         for ks, l, w in self.rows.rows: f.addRow(l, w)
         self.err = W.QLabel(); self.err.setWordWrap(True); self.err.setObjectName("force_error"); self.err.setStyleSheet("color:#ff8a80"); f.addRow(self.err)
         self.rows.seg.changed.connect(self.err.clear)
-        for c in (self.prof, self.rows.against): c.currentTextChanged.connect(self._refresh)
+        for c in (self.prof, self.rows.against, self.re, self.part): c.currentTextChanged.connect(self._refresh)
+        self.torque.toggled.connect(self._refresh)
+        for w in (*self.point.s, *self.rp.s, *self.dir.s): w.valueChanged.connect(lambda _: self.err.clear())
         bb = W.QDialogButtonBox(W.QDialogButtonBox.Ok | W.QDialogButtonBox.Cancel); bb.accepted.connect(self._ok); bb.rejected.connect(self.reject); f.addRow(bb)
         if force:
             p = force.params; self.part.setCurrentText(p["part"]); self.torque.setChecked(p.get("torque", False))
-            self.point.set(np.array(p["point"]) * 1e3); self.dir.set(p["direction"]); self.frame.setCurrentText(p.get("frame", "world"))
+            self.point.set(np.array(p["point"]) * 1e3); self.dir.set(p["direction"]); fr = p.get("frame", "world"); self.frame.setCurrentText({"body": "this part", "part": f"part {p.get('frame_part')}"}.get(fr, fr))
+            if p.get("reaction"): self.re.setCurrentText(p["reaction"]); self.rp.set(np.array(p.get("reaction_point", p["point"])) * 1e3)
             m = p["magnitude"]; m = m if isinstance(m, dict) else dict(kind="constant", value=m); k = m["kind"]; self.prof.setCurrentText(k)
             if k == "constant": self.mag.setValue(m["value"])
             elif k in ("step", "harmonic"):
@@ -448,6 +539,7 @@ class ForceDialog(W.QDialog):
         self._refresh()
 
     def _refresh(self):
+        re = self.re.currentIndex() > 0; line = re and not self.torque.isChecked(); self.form.setRowVisible(self.rp, line); self.form.setRowVisible(self.rnote, line); self.form.setRowVisible(self.dir, not line); self.form.setRowVisible(self.frame, not line)
         self.err.clear(); k = self.prof.currentText(); self.form.setRowVisible(self.mag, k == "constant"); self.rows.show(k)
         for n, w in self.v.items(): self.form.setRowVisible(w, n in dict(step=("initial", "final", "start", "end"), harmonic=("amplitude", "freq_hz", "average", "phase")).get(k, ()))
         self.adjustSize()
@@ -462,12 +554,20 @@ class ForceDialog(W.QDialog):
     def _ok(self):
         try: force_function(self._magnitude()).value(0.0)
         except Exception as ex: self.err.setText(f"Force not usable: {ex}"); return
+        p = self.result().params
+        if p.get("reaction") == p["part"]: self.err.setText("The reaction must be on another part."); return
+        if p.get("reaction") and not p["torque"]:
+            if np.allclose(p["reaction_point"], p["point"], atol=1e-9): self.err.setText("The two points are the same, so the force has no direction."); return
+        elif not any(p["direction"]): self.err.setText("The direction is zero."); return
         self.accept()
 
     def result(self) -> ForceDef:
         d = np.array(self.dir.get(), float); d = d / np.linalg.norm(d) if np.linalg.norm(d) else d
+        fr = self.frame.currentText(); ex = {"frame": {"world": "world", "this part": "body"}.get(fr, "part")}
+        if ex["frame"] == "part": ex["frame_part"] = fr[5:]
+        if self.re.currentIndex() > 0: ex.update(reaction=self.re.currentText(), reaction_point=(np.array((self.point if self.torque.isChecked() else self.rp).get()) * 1e-3).tolist())
         return ForceDef(self.name.text() or "Force", "applied", dict(part=self.part.currentText(), point=(np.array(self.point.get()) * 1e-3).tolist(),
-                        direction=d.tolist(), magnitude=self._magnitude(), torque=self.torque.isChecked(), frame=self.frame.currentText()))
+                        direction=d.tolist(), magnitude=self._magnitude(), torque=self.torque.isChecked(), **ex))
 
 
 class ContactDialog(W.QDialog):
@@ -481,6 +581,10 @@ class ContactDialog(W.QDialog):
         for n in part_names:
             c = W.QCheckBox(n); c.setObjectName(f"contact_part_{n}"); c.toggled.connect(lambda _: self.err.clear()); bl.addWidget(c); self.checks[n] = c
         sa = W.QScrollArea(); sa.setWidget(box); sa.setWidgetResizable(True); sa.setMinimumHeight(110)
+        box2 = W.QWidget(); bl2 = W.QVBoxLayout(box2); bl2.setContentsMargins(4, 4, 4, 4); self.checks2 = {}
+        for n in part_names: c = W.QCheckBox(n); c.setObjectName(f"contact_part2_{n}"); c.toggled.connect(lambda _: self.err.clear()); bl2.addWidget(c); self.checks2[n] = c
+        self.sb = W.QScrollArea(); self.sb.setWidget(box2); self.sb.setWidgetResizable(True); self.sb.setMinimumHeight(110)
+        self.two = W.QCheckBox("Only between two groups"); self.two.setObjectName("contact_two"); self.two.toggled.connect(lambda _: self._model())
         self.model = W.QComboBox(); self.model.setObjectName("contact_model"); self.model.addItems(["Rigid (no penetration)", "Elastic (stiffness and damping)"])
         self.rest = _spin(0, 1, 0.0, 3); self.rest.setObjectName("contact_e"); self.vimp = _spin(0.01, 1e6, 10.0, 3, " mm/s")
         self.k = _spin(1e-6, 1e12, 3000.0, 3); self.e = _spin(1.0, 5.0, 1.5, 2)
@@ -489,7 +593,7 @@ class ContactDialog(W.QDialog):
         self.mus = _spin(0, 10, 0.3, 3); self.mud = _spin(0, 10, 0.25, 3)
         self.vs = _spin(1e-4, 1e6, 0.1, 4, " mm/s"); self.vd = _spin(2e-4, 1e6, 10.16, 4, " mm/s")
         for w, o in ((self.k, "k"), (self.e, "e"), (self.c, "c"), (self.mus, "mus"), (self.mud, "mud")): w.setObjectName(f"contact_{o}")
-        for lab, w in (("Name", self.name), ("Parts that can touch", sa), ("Contact model", self.model), ("Bounce (restitution, 0 to 1)", self.rest), ("Impact if faster than", self.vimp), ("Stiffness k (N/mm^e)", self.k), ("Exponent e", self.e),
+        for lab, w in (("Name", self.name), ("Parts that can touch", sa), ("", self.two), ("Second group", self.sb), ("Contact model", self.model), ("Bounce (restitution, 0 to 1)", self.rest), ("Impact if faster than", self.vimp), ("Stiffness k (N/mm^e)", self.k), ("Exponent e", self.e),
                        ("Max damping", self.c), ("Penetration at max damping", self.dmax), ("", self.fric), ("Static coefficient", self.mus),
                        ("at slip speed", self.vs), ("Dynamic coefficient", self.mud), ("from slip speed", self.vd)): f.addRow(lab, w)
         for w in (self.mus, self.mud, self.vs, self.vd): self.fric.toggled.connect(w.setEnabled)
@@ -500,8 +604,10 @@ class ContactDialog(W.QDialog):
         self._model()
         if force:
             p = force.params
-            for n in p["parts"]:
-                if n in self.checks: self.checks[n].setChecked(True)
+            self.two.setChecked(bool(p.get("group_a")))
+            for ch, ns in ((self.checks, p.get("parts") or p.get("group_a") or []), (self.checks2, p.get("group_b") or [])):
+                for n in ns:
+                    if n in ch: ch[n].setChecked(True)
             if p.get("model", "elastic") == "rigid":
                 self.rest.setValue(p["e"]); self.vimp.setValue(p["v_impact"] * 1e3); self.mus.setValue(p["mu_s"]); self.mud.setValue(p["mu_d"])
                 self.fric.setChecked(p["mu_s"] > 0 or p["mu_d"] > 0); return
@@ -511,7 +617,7 @@ class ContactDialog(W.QDialog):
             self.mus.setValue(p["mu_s"]); self.mud.setValue(p["mu_d"]); self.vs.setValue(p["v_s"] * 1e3); self.vd.setValue(p["v_d"] * 1e3)
 
     def _model(self):
-        rigid = self.model.currentIndex() == 0
+        rigid = self.model.currentIndex() == 0; self.err.clear(); self.form.setRowVisible(self.sb, self.two.isChecked())
         for w in (self.rest, self.vimp): self.form.setRowVisible(w, rigid)
         for w in (self.k, self.e, self.c, self.dmax, self.vs, self.vd): self.form.setRowVisible(w, not rigid)
         self.note.setText("Parts never overlap. An impact is reported as an impulse (N·s), because a rigid impact has no peak force. Friction defaults: dry steel, from the SolidWorks help." if rigid else
@@ -519,37 +625,61 @@ class ContactDialog(W.QDialog):
         self.adjustSize()
 
     def _ok(self):
-        if sum(c.isChecked() for c in self.checks.values()) < 2: self.err.setText("Tick at least two parts."); return
+        p = self.result().params
+        if self.two.isChecked():
+            if not p["group_a"] or not p["group_b"] or len(set(p["group_a"] + p["group_b"])) < 2: self.err.setText("Tick at least one part in each group, two different parts in total."); return
+        elif len(p["parts"]) < 2: self.err.setText("Tick at least two parts."); return
         if self.fric.isChecked() and self.mud.value() > self.mus.value(): self.err.setText("The dynamic coefficient must not be above the static one."); return
         if self.model.currentIndex() == 1 and self.vd.value() <= self.vs.value(): self.err.setText("The dynamic slip speed must be above the static one."); return
         self.accept()
 
     def result(self) -> ForceDef:
-        e = self.e.value(); fr = self.fric.isChecked()
+        e = self.e.value(); fr = self.fric.isChecked(); on = lambda ch: [n for n, c in ch.items() if c.isChecked()]
+        who = dict(group_a=on(self.checks), group_b=on(self.checks2)) if self.two.isChecked() else dict(parts=on(self.checks))
         if self.model.currentIndex() == 0:
-            return ForceDef(self.name.text() or "Contact", "contact", dict(model="rigid", parts=[n for n, c in self.checks.items() if c.isChecked()], e=self.rest.value(),
+            return ForceDef(self.name.text() or "Contact", "contact", dict(model="rigid", **who, e=self.rest.value(),
                             mu_s=self.mus.value() if fr else 0.0, mu_d=self.mud.value() if fr else 0.0, v_impact=self.vimp.value() * 1e-3))
-        return ForceDef(self.name.text() or "Contact", "contact", dict(model="elastic",
-            parts=[n for n, c in self.checks.items() if c.isChecked()], k=self.k.value() * 1e3 ** e, exp=e, cmax=self.c.value() * 1e3,
+        return ForceDef(self.name.text() or "Contact", "contact", dict(model="elastic", **who, k=self.k.value() * 1e3 ** e, exp=e, cmax=self.c.value() * 1e3,
             dmax=self.dmax.value() * 1e-3, mu_s=self.mus.value() if fr else 0.0, mu_d=self.mud.value() if fr else 0.0,
             v_s=self.vs.value() * 1e-3, v_d=self.vd.value() * 1e-3))
 
 
 class GravityDialog(W.QDialog):
-    def __init__(self, parent, force: ForceDef | None = None):
+    def __init__(self, parent, force: ForceDef | None = None, request_pick=None):
         super().__init__(parent); self.setWindowTitle("Gravity"); self.setObjectName("GravityDialog")
         f = W.QFormLayout(self)
-        self.dir = W.QComboBox(); self.dir.setObjectName("gravity_dir"); self.dir.addItems(["-Y", "-Z", "-X", "+X", "+Y", "+Z"])
+        self.dir = W.QComboBox(); self.dir.setObjectName("gravity_dir"); self.dir.addItems(["-Y", "-Z", "-X", "+X", "+Y", "+Z", "Other"]); self.vec = Vec3((0, -1, 0), name="gravity_vec")
+        self.request_pick = request_pick; self.pick = W.QPushButton("Pick direction from a face…"); self.pick.setObjectName("gravity_pick"); self.pick.clicked.connect(self._pick)
+        self.err = W.QLabel(); self.err.setObjectName("gravity_error"); self.err.setStyleSheet("color:#ff8a80")
         self.val = _spin(0, 1e6, 9.80665, 5, " m/s²"); self.val.setObjectName("gravity_val")
-        f.addRow("Direction", self.dir); f.addRow("Value", self.val)
-        bb = W.QDialogButtonBox(W.QDialogButtonBox.Ok | W.QDialogButtonBox.Cancel); bb.accepted.connect(self.accept); bb.rejected.connect(self.reject); f.addRow(bb)
+        f.addRow("Direction", self.dir); f.addRow("Points along", self.vec); f.addRow(self.pick); f.addRow("Value", self.val); f.addRow(self.err); self.form = f
+        bb = W.QDialogButtonBox(W.QDialogButtonBox.Ok | W.QDialogButtonBox.Cancel); bb.accepted.connect(self._ok); bb.rejected.connect(self.reject); f.addRow(bb)
         if force:
             g = np.array(force.params["g"]); n = np.linalg.norm(g); self.val.setValue(n)
+            if n > 0: self.vec.set(g / n); self.dir.setCurrentText("Other")
             for i, ax in enumerate("XYZ"):
-                if abs(g[i]) > 0.99 * n: self.dir.setCurrentText(("+" if g[i] > 0 else "-") + ax)
+                if n > 0 and abs(g[i]) > (1 - 1e-12) * n: self.dir.setCurrentText(("+" if g[i] > 0 else "-") + ax)
+        self.dir.currentTextChanged.connect(self._refresh); self._refresh()
+
+    def _refresh(self, *_):
+        o = self.dir.currentText() == "Other"; self.err.clear(); self.form.setRowVisible(self.vec, o); self.form.setRowVisible(self.pick, o); self.adjustSize()
+
+    def _pick(self):
+        if self.request_pick:
+            self.hide()
+            def done(info, part):
+                if info is not None: self.vec.set(info.axis)
+                self.show(); self.raise_()
+            self.request_pick(done)
+
+    def _ok(self):
+        if self.dir.currentText() == "Other" and not any(self.vec.get()): self.err.setText("The direction is zero."); return
+        self.accept()
 
     def result(self) -> ForceDef:
-        s = self.dir.currentText(); v = np.zeros(3); v["XYZ".index(s[1])] = (1 if s[0] == "+" else -1) * self.val.value()
+        s = self.dir.currentText(); v = np.zeros(3)
+        if s == "Other": v = np.array(self.vec.get(), float); v *= self.val.value() / np.linalg.norm(v)
+        else: v["XYZ".index(s[1])] = (1 if s[0] == "+" else -1) * self.val.value()
         return ForceDef("Gravity", "gravity", {"g": v.tolist()})
 
 
