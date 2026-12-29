@@ -113,6 +113,18 @@ class ForceDef:
 
 
 @dataclass
+class EventDef:
+    """Task of an event-based study, see motion/events.py. SI units, points in world axes at t = 0.
+    trigger: kind = time (at) | event (event, when start/end) | joint (joint, value, when above/below) | distance (part_a, point_a, part_b, point_b,
+    value, when below/above) | line (part, point, direction, range, when on/off) | interference (part_a, part_b, when on/off, min_depth); delay (s).
+    action: on = motor | force | joint | study; target; op = on/off/change/stop/move; value; duration; profile."""
+    name: str
+    trigger: dict = field(default_factory=lambda: {"kind": "time", "at": 0.0})
+    action: dict = field(default_factory=lambda: {"on": "study"})
+    repeat: bool = False
+
+
+@dataclass
 class Scene:
     step_path: str = ""
     parts: list[PartDef] = field(default_factory=list)
@@ -123,6 +135,7 @@ class Scene:
     couplings: list[CouplingDef] = field(default_factory=list)
     flex_mode: str = "off"               # 'off', 'redundant' or 'all': which joints become bushings
     flex: dict = field(default_factory=lambda: dict(BUSHING))
+    events: list[EventDef] = field(default_factory=list)
     collision: dict = field(default_factory=dict)   # part name -> {'v','f'} closed mesh, world axes at t0, origin at COM. Rebuilt from CAD, not saved.
 
     def joint(self, name): return next(j for j in self.joints if j.name == name)
@@ -140,7 +153,7 @@ class Scene:
     def from_json(text):
         d = json.loads(text)
         sc = Scene(d["step_path"], [PartDef(**p) for p in d["parts"]], [], [ForceDef(**f) for f in d["forces"]], d["t_end"], d["dt"],
-                   [CouplingDef(**c) for c in d.get("couplings", [])], d.get("flex_mode", "off"), d.get("flex", dict(BUSHING)))
+                   [CouplingDef(**c) for c in d.get("couplings", [])], d.get("flex_mode", "off"), d.get("flex", dict(BUSHING)), [EventDef(**e) for e in d.get("events", [])])
         for j in d["joints"]:
             m = j.pop("motor")
             sc.joints.append(JointDef(**j, motor=MotorDef(**m) if m else None))

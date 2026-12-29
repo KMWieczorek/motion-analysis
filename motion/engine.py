@@ -12,6 +12,7 @@ import numpy as np
 from .core import Model, Gravity, SpringDamper, AppliedForce, quat_to_mat, quat_from_mat
 from .loads import part_loads
 from .rigid import simulate_rigid
+from .events import EventRunner, Switched
 from .functions import corners
 from .scene import force_function, Scene, GROUND, MOTOR_JOINTS
 
@@ -55,6 +56,7 @@ class RunResult:
     averaged: bool = False                               # forces and accelerations are means over one output interval
     loads: list = field(default_factory=list)            # see motion/loads.py
     reflected: dict = field(default_factory=dict)        # joint name -> (T,) reflected inertia (kg m2) or mass (kg) at the motor; nan: undefined
+    events: list = field(default_factory=list)           # what fired: dict(t, event, action)
     notes: list = field(default_factory=list)            # warnings for the user
     motor_power: dict = field(default_factory=dict)   # joint name -> (T,) W, effort x relative rate
 
@@ -99,10 +101,11 @@ class NativeEngine(Engine):
             M.add_body(p.name, p.mass, np.array(p.inertia), r=p.com, v=p.initial_velocity,
                        w=p.initial_angular_velocity, fixed=p.fixed)
         def body(n): return M.ground if n == GROUND else M.body(n)
-        self.joint_map = {}; self.contacts = []; self.rigid = []; self.shapes = {}; cache = {}
+        self.joint_map = {}; self.contacts = []; self.rigid = []; self.shapes = {}; self.motors = {}; self.applied = {}; self.events = None; cache = {}
         for j in scene.joints:
             a, b = body(j.a), body(j.b)
             mo = j.motor.function() if j.motor else None
+            if mo is not None and scene.events: mo = self.motors[j.name] = Switched(mo)
             if mo is not None and j.kind not in MOTOR_JOINTS: raise ValueError(f"motor not supported on {j.kind} joints")
             fx = j.bushing or (scene.flex if j.name in soft else None)
             M.flex = (fx["kt"], fx["ct"], fx["kr"], fx["cr"]) if fx else None
@@ -140,6 +143,7 @@ class NativeEngine(Engine):
             elif f.kind == "applied":
                 b = body(p["part"])
                 fn = force_function(p.get("magnitude", 0.0))
+                if scene.events: fn = self.applied[f.name] = Switched(fn)
                 M.add_force(AppliedForce(b.index, p["direction"], fn, b.local_point(p["point"]), p.get("frame", "world"), p.get("torque", False)))
             elif f.kind == "contact":
                 from .contact import ContactForce, CollisionShape
@@ -170,6 +174,17 @@ class NativeEngine(Engine):
                 M.add_force(cf); self.contacts.append(cf)
             else:
                 raise ValueError(f.kind)
+        if scene.events:
+            from .contact import CollisionShape
+            sh = dict(self.shapes)
+            for e in scene.events:
+                for k in ("part", "part_a", "part_b") if e.trigger["kind"] in ("line", "interference") else ():
+                    n = e.trigger.get(k)
+                    if n is None: continue
+                    if n not in scene.collision: raise ValueError(f"event '{e.name}': no geometry for part '{n}'")
+                    if n not in cache: cache[n] = CollisionShape(scene.collision[n]["v"], scene.collision[n]["f"], n)
+                    sh[body(n).index] = cache[n]
+            self.events = EventRunner(M, scene, {j.name: self.joint_map[j.name] for j in scene.joints}, self.motors, self.applied, sh, body)
         return M
 
     def run(self, scene, t_end, dt, progress=None):
@@ -189,13 +204,13 @@ class NativeEngine(Engine):
                 if isinstance(f, SpringDamper):
                     m = 0.1 * min(M.bodies[b].mass for b in (f.i, f.j) if not M.bodies[b].fixed)
                     h = min([h] + [0.5 * math.sqrt(m / f.k)] * (f.k > 0) + [0.5 * m / f.c] * (f.c > 0))
-            res, hits, st = simulate_rigid(M, self.shapes, self.rigid, t_end, dt, h, progress)
+            res, hits, st = simulate_rigid(M, self.shapes, self.rigid, t_end, dt, h, progress, self.events)
         elif self.contacts:                     # stiff: implicit integrator, steps short enough not to miss a contact
-            res = M.simulate_stiff(t_end, dt, callback=cb, step_limit=lambda S, a, al: min(c.max_step(S, a, al) for c in self.contacts))
+            res = M.simulate_stiff(t_end, dt, callback=cb, events=self.events, step_limit=lambda S, a, al: min(c.max_step(S, a, al) for c in self.contacts))
         elif flex:
-            res = M.simulate_stiff(t_end, dt, rtol=1e-6, atol=1e-9, jac_step=1e-7, callback=cb)
+            res = M.simulate_stiff(t_end, dt, rtol=1e-6, atol=1e-9, jac_step=1e-7, callback=cb, events=self.events)
         else:
-            res = M.simulate(t_end, dt, callback=cb)
+            res = M.simulate(t_end, dt, callback=cb, events=self.events)
         T, N = len(res.frames), len(M.bodies)
         r = np.array([f.S.r for f in res.frames]); q = np.array([f.S.q for f in res.frames])
         v = np.array([f.S.v for f in res.frames]); w = np.array([f.S.w for f in res.frames])
@@ -222,6 +237,7 @@ class NativeEngine(Engine):
                         dof, red, res.initial_residual, r[0].copy() if T else None, self.name, [], self.gravity)
         out.joint_motion, out.joint_point = motion, pts
         out.coupling_effort = {c.name: res.coupling_effort(self.joint_map[c.name]) for c in scene.couplings}
+        if self.events is not None: out.events = self.events.log; notes += list(dict.fromkeys(self.events.notes))
         out.motor_power = pw; out.reflected, out.notes = refl, notes; out.redundancy = rep
         def add(pair, F, P, Mo):
             key = f"{names[pair[0]]} | {names[pair[1]]}"

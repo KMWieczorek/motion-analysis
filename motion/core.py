@@ -481,6 +481,7 @@ class Model:
         self.constraints: list[Constraint] = []
         self.joints: list[Joint] = []
         self.forces: list[Force] = []
+        self.off: set = set()                      # ids of constraints that events have switched off
         self.coords: list = []                     # coordinates that carry a turn count (extra solver states)
         self.ground = self.add_body("ground", fixed=True)
 
@@ -706,6 +707,7 @@ class Model:
         acc = np.zeros(self.m) if need_acc else None
         vel = np.zeros(self.m) if need_vel else None
         for c, r0 in zip(self.constraints, self.row0):
+            if id(c) in self.off: continue         # zero row: no condition, no reaction
             sl = slice(r0, r0 + c.rows)
             phi[sl] = c.phi(S, t)
             for bi, blk in c.blocks(S, t):
@@ -765,7 +767,7 @@ class Model:
         Gravity, applied forces, contacts and flexible joints are not included. nan where the motion is locked or the motor is redundant."""
         out = np.full(len(frames), np.nan); d = self.row_of(joint.driver)
         for k, fr in enumerate(frames):
-            _, G, _, _ = self._assemble(fr.S, fr.t, False, False); H = G.copy()                     # H = G M^-1/2
+            self.off = set(fr.off); _, G, _, _ = self._assemble(fr.S, fr.t, False, False); H = G.copy()                     # H = G M^-1/2
             for bi in self.dyn_idx:
                 b = self.bodies[bi]; c = self.col[bi]; e, Q = np.linalg.eigh(fr.S.A[bi] @ b.inertia @ fr.S.A[bi].T)
                 H[:, c:c + 3] /= math.sqrt(b.mass); H[:, c + 3:c + 6] = H[:, c + 3:c + 6] @ (Q / np.sqrt(e))
@@ -886,8 +888,8 @@ class Model:
         rank = len(self._independent_rows(G))
         return self.nd - rank, self.m - rank
 
-    def simulate(self, t_end, dt=0.01, rtol=1e-9, atol=1e-11, method="DOP853", t0=0.0, max_step=None, callback=None):
-        """callback(t, t_end) is called after every frame; return True from it to cancel."""
+    def simulate(self, t_end, dt=0.01, rtol=1e-9, atol=1e-11, method="DOP853", t0=0.0, max_step=None, callback=None, events=None):
+        """callback(t, t_end) is called after every frame; return True from it to cancel. events: see motion/events.py."""
         self._layout()
         y0 = self.pack()
         S0 = self.unpack(y0)
@@ -896,22 +898,34 @@ class Model:
         ts = np.arange(t0, t_end + 0.5 * dt, dt)
         res = Result(self, [])
         res.initial_residual = init_res
+        ev = events
+        if ev is not None: y = self.project(self._repack(ev.begin(self.unpack(y))), t0)
         for k, t in enumerate(ts):
-            if k > 0:
-                sol = solve_ivp(self.rhs, (ts[k - 1], t), y, method=method, rtol=rtol, atol=atol,
-                                max_step=max_step if max_step else np.inf)
-                if not sol.success:
-                    raise RuntimeError(f"integration failed at t={t}: {sol.message}")
-                y = self.project(sol.y[:, -1], t)
+            a0 = ts[k - 1] if k else t
+            while a0 < t:                                       # one pass, or one per event inside the output step
+                b0 = min(t, ev.next_time()) if ev is not None else t
+                if b0 > a0:
+                    sol = solve_ivp(self.rhs, (a0, b0), y, method=method, rtol=rtol, atol=atol,
+                                    max_step=max_step if max_step else np.inf, dense_output=ev is not None)
+                    if not sol.success:
+                        raise RuntimeError(f"integration failed at t={b0}: {sol.message}")
+                    te = ev.first(lambda s: self.unpack(sol.sol(s)), a0, b0) if ev is not None else None
+                    y = self.project(sol.y[:, -1] if te is None or te >= b0 else sol.sol(te), b0 if te is None else te)
+                    a0 = b0 if te is None else te
+                if ev is not None and ev.next_time() <= a0 + 1e-12:
+                    y = self.project(self._repack(ev.fire(self.unpack(y), a0)), a0)
+                    if ev.stopped is not None: break
+            if ev is not None and ev.stopped is not None and (ev.stopped < t or k == 0): break
             S = self.unpack(y)
             a, al, lam, _ = self.dynamics(S, t)
-            res.frames.append(Frame(t, S, a, al, lam))
+            res.frames.append(Frame(t, S, a, al, lam, frozenset(self.off)))
             if callback is not None and callback(t, t_end):
                 res.cancelled = True
                 break
+            if ev is not None and ev.stopped is not None: break
         return res
 
-    def simulate_stiff(self, t_end, dt=0.01, rtol=1e-5, atol=1e-7, step_limit=None, drift_tol=1e-6, stab=50.0, jac_step=None, callback=None):
+    def simulate_stiff(self, t_end, dt=0.01, rtol=1e-5, atol=1e-7, step_limit=None, drift_tol=1e-6, stab=50.0, jac_step=None, callback=None, events=None):
         """For contact and friction: one continuous implicit (BDF) run instead of a restart at every output frame.
         Baumgarte terms (rate stab, 1/s) hold the constraints during the run, with a restart if the drift exceeds drift_tol.
         Output frames are projected exactly onto the constraints and their reactions are computed without those terms. step_limit(S, a, alpha) -> longest step."""
@@ -923,10 +937,12 @@ class Model:
         ts = np.arange(0.0, t_end + 0.5 * dt, dt)
         def frame(t, y):
             S = self.unpack(y); a, al, lam, _ = self.dynamics(S, t)
-            res.frames.append(Frame(t, S, a, al, lam))
+            res.frames.append(Frame(t, S, a, al, lam, frozenset(self.off)))
             res.cancelled = bool(callback is not None and callback(t, t_end))
             return res.cancelled
-        if frame(ts[0], y) or len(ts) == 1: return res
+        ev = events
+        if ev is not None: y = self.project(self._repack(ev.begin(self.unpack(y))), 0.0)
+        if frame(ts[0], y) or len(ts) == 1 or (ev is not None and ev.stopped is not None): return res
         def start(t, y, h):
             f = lambda tt, yy: self.rhs(tt, yy, stab)
             def jac(tt, yy):                                   # fixed increment: scipy's shrinks with atol and drowns in round-off
@@ -940,11 +956,20 @@ class Model:
             if step_limit is not None: s.max_step = max(step_limit(self.unpack(s.y), *self._last_acc), 1e-9)
             msg = s.step()
             if s.status == "failed": raise RuntimeError(f"integration failed at t={s.t}: {msg}")
-            if k < len(ts) and ts[k] <= s.t:
+            te = None
+            if ev is not None:                                 # go back to the event if the step went past one
+                f = s.dense_output(); b0 = min(s.t, ev.next_time()); te = ev.first(lambda q: self.unpack(f(q)), s.t_old, b0) if b0 > s.t_old else None
+                if te is None and b0 <= s.t and ev.next_time() <= b0: te = b0
+            upto = s.t if te is None else te
+            if k < len(ts) and ts[k] <= upto:
                 f = s.dense_output()
-                while k < len(ts) and ts[k] <= s.t:
+                while k < len(ts) and ts[k] <= upto:
                     if frame(ts[k], self.project(f(ts[k]), ts[k])): return res
                     k += 1
+            if te is not None:
+                y = self.project(self._repack(ev.fire(self.unpack(self.project(f(te), te)), te)), te)
+                if ev.stopped is not None or te >= ts[-1]: return res
+                s = start(te, y, min(dt, 1e-4)); continue
             if s.status == "running" and self.m and np.max(np.abs(self._assemble(self.unpack(s.y), s.t, False, False)[0])) > drift_tol:
                 s = start(s.t, self.project(s.y, s.t), s.h_abs)
         return res
@@ -965,6 +990,7 @@ class Frame:
     a: np.ndarray
     alpha: np.ndarray
     lam: np.ndarray
+    off: frozenset = frozenset()
 
 
 class Result:
@@ -998,7 +1024,9 @@ class Result:
     def angular_acceleration(self, body): return np.array([f.alpha[self._bi(body)] for f in self.frames])
 
     def constraint_residual(self):
-        return np.array([np.max(np.abs(self.model._assemble(f.S, f.t, False, False)[0]), initial=0.0) for f in self.frames])
+        out = []
+        for f in self.frames: self.model.off = set(f.off); out.append(np.max(np.abs(self.model._assemble(f.S, f.t, False, False)[0]), initial=0.0))
+        return np.array(out)
 
     def joint_loads(self, joint: Joint):
         """{body index: (force[n,3], moment about the centre of mass[n,3])} on every body the joint or coupling acts on."""

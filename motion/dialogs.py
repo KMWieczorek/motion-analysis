@@ -5,11 +5,13 @@ from __future__ import annotations
 import math
 
 import numpy as np
-from PySide6.QtCore import Signal
+from PySide6.QtCore import QTimer, Signal
 from PySide6 import QtCore, QtWidgets as W
 
+from .events import SHAPES
 from .functions import SEGMENTS
-from .scene import JointDef, MotorDef, ForceDef, CouplingDef, GROUND, JOINT_KINDS, MOTOR_JOINTS, COUPLING_KINDS, BUSHING, MOTOR_KINDS, QUANTITIES, FORCE_PROFILES, force_function
+from .interference import Checker
+from .scene import EventDef, JointDef, MotorDef, ForceDef, CouplingDef, GROUND, JOINT_KINDS, MOTOR_JOINTS, COUPLING_KINDS, BUSHING, MOTOR_KINDS, QUANTITIES, FORCE_PROFILES, force_function
 
 
 def _spin(lo=-1e9, hi=1e9, val=0.0, dec=6, suffix=""):
@@ -537,3 +539,155 @@ class PartDialog(W.QDialog):
     def apply(self, part):
         part.density, part.fixed = self.dens.value(), self.fixed.isChecked()
         part.initial_velocity = (np.array(self.v0.get()) * 1e-3).tolist(); part.initial_angular_velocity = self.w0.get()
+
+
+class EventDialog(W.QDialog):
+    """Task of an event-based study: when something happens, a motor, force or joint is switched (motion/events.py)."""
+    TR = {"time": "At a time", "event": "Another event", "joint": "Joint reaches an angle or travel", "distance": "Distance between two points", "line": "Part crosses a line", "interference": "Two parts overlap"}
+    WHEN = {"event": (("start", "starts"), ("end", "ends")), "joint": (("above", "rises to the value"), ("below", "falls to the value")), "distance": (("below", "gets as small as"), ("above", "gets as large as")),
+            "line": (("on", "part enters the line"), ("off", "part leaves the line")), "interference": (("on", "overlap begins"), ("off", "overlap ends"))}
+    AC = {"motor": "Motor", "force": "Force or torque", "joint": "Joint", "study": "Stop the study"}
+    OP = {"motor": (("change", "change speed to"), ("move", "move by"), ("stop", "stop and hold"), ("on", "on (its own motion)"), ("off", "off (joint moves freely)")),
+          "force": (("on", "on"), ("off", "off"), ("change", "change to")), "joint": (("off", "off (release)"), ("on", "on (lock again)")), "study": ()}
+
+    def __init__(self, parent, scene, e: EventDef | None = None, next_name="Event1"):
+        super().__init__(parent); self.setWindowTitle("Event"); self.setObjectName("EventDialog"); self.sc = scene; parts = [p.name for p in scene.parts]
+        f = self.form = W.QFormLayout(self); C = lambda items=(), n="": self._combo(items, n); self.old = e.name if e else None
+        self.name = W.QLineEdit(e.name if e else next_name); self.tr = C(self.TR.values(), "event_trigger"); self.when = C(n="event_when")
+        self.at = _spin(0, 1e6, 1.0, suffix=" s"); self.ev = C([x.name for x in scene.events if x.name != self.old], "event_event")
+        self.joint = C([j.name for j in scene.joints if j.kind in MOTOR_JOINTS], "event_joint"); self.val = _spin(val=0.0); self.pa = C([GROUND] + parts, "event_part_a"); self.pta = Vec3(suffix=" mm", name="event_pta")
+        self.pb = C(parts, "event_part_b"); self.ptb = Vec3(suffix=" mm", name="event_ptb"); self.dist = _spin(0, 1e9, 10.0, suffix=" mm")
+        self.pt = Vec3(suffix=" mm", name="event_pt"); self.dir = Vec3((0, 0, 1), name="event_dir"); self.range = _spin(0, 1e9, 100.0, suffix=" mm"); self.depth = _spin(0, 1e6, 0.05, 4, " mm"); self.delay = _spin(0, 1e6, 0.0, suffix=" s")
+        self.repeat = W.QCheckBox("Repeat every time the condition becomes true again")
+        self.ac = C(self.AC.values(), "event_action"); self.tg = C(n="event_target"); self.op = C(n="event_op"); self.v = _spin(val=0.0); self.dur = _spin(0, 1e6, 0.1, suffix=" s"); self.shape = C(SHAPES, "event_profile"); self.shape.setCurrentText("Cubic")
+        self.note = W.QLabel(); self.note.setWordWrap(True); self.err = W.QLabel(); self.err.setWordWrap(True); self.err.setObjectName("event_error"); self.err.setStyleSheet("color:#ff8a80")
+        head = lambda t: W.QLabel(f"<b>{t}</b>")
+        self.rows = [("", "Name", self.name), ("", head("When"), None), ("", "Trigger", self.tr), ("time", "Time", self.at), ("event", "Event", self.ev), ("joint", "Joint", self.joint), ("distance", "Point 1 on", self.pa), ("distance", "at (start pose)", self.pta),
+                     ("distance line interference", "Part", self.pb), ("distance", "Point 2 at (start pose)", self.ptb), ("line", "Line starts at", self.pt), ("line", "Direction", self.dir), ("line", "Length", self.range),
+                     ("event joint distance line interference", "Condition", self.when), ("joint", "Value", self.val), ("distance", "Distance", self.dist), ("interference", "Ignore overlap thinner than", self.depth),
+                     ("event joint distance line interference", "Delay", self.delay), ("event joint distance line interference", "", self.repeat), ("", head("Then"), None), ("", "Act on", self.ac)]
+        for ks, lab, w in self.rows: f.addRow(lab) if w is None else f.addRow(lab, w)
+        for lab, w in (("Which", self.tg), ("Action", self.op), ("Value", self.v), ("Duration", self.dur), ("Shape over time", self.shape)): f.addRow(lab, w)
+        f.addRow(self.note); f.addRow(self.err)
+        bb = W.QDialogButtonBox(W.QDialogButtonBox.Ok | W.QDialogButtonBox.Cancel); bb.accepted.connect(self._ok); bb.rejected.connect(self.reject); f.addRow(bb)
+        if e: self._load(e)
+        else: self._trig(); self._act()
+        self.tr.currentIndexChanged.connect(self._trig); self.ac.currentIndexChanged.connect(self._act)
+        for c in (self.op, self.tg, self.joint): c.currentIndexChanged.connect(self._refresh)
+        self._refresh()
+
+    def _combo(self, items, name): c = W.QComboBox(); c.addItems(list(items)); c.setObjectName(name); return c
+    def k(self): return list(self.TR)[self.tr.currentIndex()]
+    def on(self): return list(self.AC)[self.ac.currentIndex()]
+    def _key(self, c, table): return table[c.currentIndex()][0] if 0 <= c.currentIndex() < len(table) else None
+    def _lin(self, n): return any(j.name == n and j.kind == "prismatic" for j in self.sc.joints)
+
+    def _trig(self): self.when.clear(); self.when.addItems([t for _, t in self.WHEN.get(self.k(), ())]); self._refresh()
+
+    def _act(self):
+        o = self.on(); self.op.blockSignals(True); self.op.clear(); self.op.addItems([t for _, t in self.OP[o]]); self.op.blockSignals(False); self.tg.blockSignals(True); self.tg.clear()
+        self.tg.addItems(dict(motor=[j.name for j in self.sc.joints if j.motor], force=[x.name for x in self.sc.forces if x.kind == "applied"], joint=[j.name for j in self.sc.joints], study=[])[o]); self.tg.blockSignals(False); self._refresh()
+
+    def _refresh(self):
+        self.err.clear(); k, o, op = self.k(), self.on(), self._key(self.op, self.OP[self.on()])
+        for ks, _, w in self.rows:
+            if ks: self.form.setRowVisible(w, k in ks.split())
+        self.form.setRowVisible(self.tg, o != "study"); self.form.setRowVisible(self.op, o != "study"); self.form.setRowVisible(self.v, op in ("change", "move"))
+        for w in (self.dur, self.shape): self.form.setRowVisible(w, op in ("change", "move") or (o == "motor" and op == "stop"))
+        self.val.setSuffix(" mm" if self._lin(self.joint.currentText()) else " deg"); lin = self._lin(self.tg.currentText())
+        self.v.setSuffix(" N or N·m" if o == "force" else (" mm" if lin else " deg") if op == "move" else (" mm/s" if lin else " rpm"))
+        self.note.setText("A motor, force or joint whose first event in the list is 'on' is off until then." if op == "on" else
+                          "A duration of 0 makes the speed jump, which needs an infinite force. That force is missing from the results." if o == "motor" and op in ("change", "stop", "move") else "")
+        self.adjustSize()
+
+    def _unit(self, o, op, tg): return 1.0 if o == "force" else 1e-3 if self._lin(tg) else math.pi / 180 if op == "move" else 2 * math.pi / 60
+
+    def _load(self, e):
+        t, a = e.trigger, e.action; k = t["kind"]; self.tr.setCurrentIndex(list(self.TR).index(k)); self._trig(); w = [x for x, _ in self.WHEN.get(k, ())]
+        if w: self.when.setCurrentIndex(w.index(t.get("when", {"event": "end"}.get(k, w[0]))))
+        self.delay.setValue(t.get("delay", 0.0)); self.repeat.setChecked(e.repeat); mm = lambda x: np.array(x) * 1e3
+        if k == "time": self.at.setValue(t["at"])
+        elif k == "event": self.ev.setCurrentText(t["event"])
+        elif k == "joint": self.joint.setCurrentText(t["joint"]); self.val.setValue(t["value"] * (1e3 if self._lin(t["joint"]) else 180 / math.pi))
+        elif k == "distance": self.pa.setCurrentText(t["part_a"]); self.pb.setCurrentText(t["part_b"]); self.pta.set(mm(t["point_a"])); self.ptb.set(mm(t["point_b"])); self.dist.setValue(t["value"] * 1e3)
+        elif k == "line": self.pb.setCurrentText(t["part"]); self.pt.set(mm(t["point"])); self.dir.set(t["direction"]); self.range.setValue(t["range"] * 1e3)
+        else: self.pa.setCurrentText(t["part_a"]); self.pb.setCurrentText(t["part_b"]); self.depth.setValue(t.get("min_depth", 5e-5) * 1e3)
+        o, op, tg = a["on"], a.get("op"), a.get("target"); self.ac.setCurrentIndex(list(self.AC).index(o)); self._act()
+        if o != "study":
+            self.tg.setCurrentText(tg); self.op.setCurrentIndex([x for x, _ in self.OP[o]].index(op)); self.v.setValue(a.get("value", 0.0) / self._unit(o, op, tg)); self.dur.setValue(a.get("duration", 0.0)); self.shape.setCurrentText(a.get("profile", "Cubic"))
+
+    def _ok(self):
+        n = self.name.text().strip(); k = self.k(); need = {"event": self.ev, "joint": self.joint}.get(k)
+        if not n or n in [x.name for x in self.sc.events if x.name != self.old]: self.err.setText("The event needs a name of its own."); return
+        if need is not None and not need.currentText(): self.err.setText("There is no other event yet." if k == "event" else "There is no joint with an angle or travel yet."); return
+        if self.on() != "study" and not self.tg.currentText(): self.err.setText("There is no motor yet; add one to a joint first." if self.on() == "motor" else f"There is no {'applied force' if self.on() == 'force' else 'joint'} yet."); return
+        if k in ("interference", "distance") and self.pa.currentText() == self.pb.currentText(): self.err.setText("Choose two different parts."); return
+        if k == "interference" and self.pa.currentText() == GROUND: self.err.setText("The ground has no shape; choose a part."); return
+        if k == "line" and not np.any(self.dir.get()): self.err.setText("The line needs a direction."); return
+        self.accept()
+
+    def result(self) -> EventDef:
+        k = self.k(); m = lambda v: (np.array(v.get()) * 1e-3).tolist(); t = {"kind": k}
+        if k == "time": t["at"] = self.at.value()
+        else: t["when"] = self._key(self.when, self.WHEN[k]); t["delay"] = self.delay.value()
+        if k == "event": t["event"] = self.ev.currentText()
+        elif k == "joint": n = self.joint.currentText(); t.update(joint=n, value=self.val.value() * (1e-3 if self._lin(n) else math.pi / 180))
+        elif k == "distance": t.update(part_a=self.pa.currentText(), point_a=m(self.pta), part_b=self.pb.currentText(), point_b=m(self.ptb), value=self.dist.value() * 1e-3)
+        elif k == "line": t.update(part=self.pb.currentText(), point=m(self.pt), direction=list(map(float, self.dir.get())), range=self.range.value() * 1e-3)
+        elif k == "interference": t.update(part_a=self.pa.currentText(), part_b=self.pb.currentText(), min_depth=self.depth.value() * 1e-3)
+        o = self.on(); a = {"on": o}
+        if o != "study":
+            op = self._key(self.op, self.OP[o]); tg = self.tg.currentText(); a.update(target=tg, op=op)
+            if op in ("change", "move"): a["value"] = self.v.value() * self._unit(o, op, tg)
+            if op in ("change", "move") or (o == "motor" and op == "stop"): a.update(duration=self.dur.value(), profile=self.shape.currentText())
+        return EventDef(self.name.text().strip(), t, a, self.repeat.isChecked() and k != "time")
+
+
+class CollisionDialog(W.QDialog):
+    """Find overlaps between chosen parts over the solved motion. Stays open beside the 3D view; choosing a line shows that moment."""
+    show_hit = Signal(object)
+
+    def __init__(self, parent, project):
+        super().__init__(parent); self.setWindowTitle("Collision check over time"); self.setObjectName("CollisionDialog"); self.pr, self.hits, self.job = project, [], None
+        v = W.QVBoxLayout(self); f = W.QFormLayout(); v.addLayout(f); n = len(project.result.t) - 1; box = W.QWidget(); bl = W.QVBoxLayout(box); self.checks = {}
+        for p in project.scene.parts: c = W.QCheckBox(p.name); c.setObjectName("collide_" + p.name); bl.addWidget(c); self.checks[p.name] = c
+        sa = W.QScrollArea(); sa.setWidgetResizable(True); sa.setWidget(box); sa.setMinimumHeight(110)
+        self.a = W.QSpinBox(); self.b = W.QSpinBox(); self.step = W.QSpinBox()
+        for w, lo, x in ((self.a, 0, 0), (self.b, 0, n), (self.step, 1, 1)): w.setRange(lo, max(n, 1)); w.setValue(x)
+        self.depth = _spin(0, 1e6, 0.05, 4, " mm"); self.only = W.QCheckBox("Stop at the first overlap")
+        for lab, w in (("Parts to check", sa), ("First output step", self.a), ("Last output step", self.b), ("Check every … steps", self.step), ("Ignore overlap thinner than", self.depth), ("", self.only)): f.addRow(lab, w)
+        t = W.QLabel("Checked at the output steps only. Curved faces are triangles within 0.02 mm, so a pin in a hole of the same size can seem to overlap by up to 0.04 mm."); t.setWordWrap(True); v.addWidget(t)
+        h = W.QHBoxLayout(); v.addLayout(h); self.go = W.QPushButton("Find now"); self.halt = W.QPushButton("Stop"); self.halt.setEnabled(False); h.addWidget(self.go); h.addWidget(self.halt)
+        self.table = W.QTableWidget(0, 5); self.table.setObjectName("collide_table"); self.table.setHorizontalHeaderLabels(["Time (s)", "Part", "Part", "Volume (mm³)", "Mean depth (mm)"]); self.table.setSelectionBehavior(W.QAbstractItemView.SelectRows)
+        self.table.setEditTriggers(W.QAbstractItemView.NoEditTriggers); self.table.horizontalHeader().setSectionResizeMode(W.QHeaderView.Stretch); self.table.setMinimumSize(560, 180); v.addWidget(self.table)
+        self.msg = W.QLabel(); self.msg.setObjectName("collide_msg"); self.msg.setWordWrap(True); v.addWidget(self.msg)
+        self.timer = QTimer(self); self.timer.timeout.connect(self._next); self.go.clicked.connect(self.start); self.halt.clicked.connect(self.stop); self.table.itemSelectionChanged.connect(self._sel)
+
+    def start(self):
+        names = [n for n, c in self.checks.items() if c.isChecked()]
+        if len(names) < 2: self.msg.setText("Tick at least two parts."); return
+        if self.b.value() < self.a.value(): self.msg.setText("The last step is before the first one."); return
+        try: self.pr.prepare_collision(names); ch = Checker(self.pr.result, self.pr.scene, names, self.depth.value() * 1e-3)
+        except Exception as ex: self.msg.setText(str(ex)); return
+        self.hits = []; self.table.setRowCount(0); self.job = (ch, iter(range(self.a.value(), self.b.value() + 1, self.step.value()))); self.go.setEnabled(False); self.halt.setEnabled(True); self.timer.start(0)
+
+    def _next(self):
+        ch, it = self.job; k = next(it, None)
+        if k is None: self._end("Finished"); return
+        try: new = ch.frame(k)
+        except Exception as ex: self._end(f"Failed: {ex}"); return
+        for h in new:
+            r = self.table.rowCount(); self.table.insertRow(r); self.hits.append(h)
+            for c, x in enumerate((f"{h['t']:.4f}", h["a"], h["b"], f"{h['volume'] * 1e9:.4g}", f"{h['thickness'] * 1e3:.4g}")): self.table.setItem(r, c, W.QTableWidgetItem(x))
+        self.msg.setText(f"Checking t = {self.pr.result.t[k]:.3f} s")
+        if new and self.only.isChecked(): self._end("Stopped at the first overlap"); self.table.selectRow(0)
+
+    def _end(self, text):
+        self.timer.stop(); self.go.setEnabled(True); self.halt.setEnabled(False); n = len(self.hits)
+        self.msg.setText(f"{text}: " + (f"{n} overlap{'s' if n > 1 else ''}, first at t = {self.hits[0]['t']:.4f} s." if n else "no overlap found."))
+
+    def stop(self): self._end("Stopped")
+    def _sel(self):
+        r = {i.row() for i in self.table.selectedItems()}
+        if r: self.show_hit.emit(self.hits[min(r)])
+    def done(self, r): self.timer.stop(); self.show_hit.emit(None); super().done(r)

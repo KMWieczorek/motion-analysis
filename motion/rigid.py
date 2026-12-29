@@ -163,7 +163,7 @@ class RigidStepper:
             Mi[c:c + 3, c:c + 3] = np.eye(3) / b.mass; Mi[c + 3:c + 6, c + 3:c + 6] = np.linalg.inv(Iw)
             fr[c:c + 3] = F[bi]; fr[c + 3:c + 6] = T[bi] - cross(S.w[bi], Iw @ S.w[bi])
         phi, G, vel, _ = M._assemble(S, t, False, True)
-        keep = M._independent_rows(G); self.Mi, self.fr, self.phi, self.G, self.vel, self.keep = Mi, fr, phi, G[keep], vel, keep
+        keep = M._independent_rows(G); self.Mi, self.fr, self.phi, self.G, self.vel, self.keep = Mi, fr, phi, G[keep], vel[keep], keep
         self.MG = Mi @ self.G.T; self.Ai = np.linalg.inv(self.G @ self.MG) if len(keep) else np.zeros((0, 0))
 
     def jac(self, pts, S):
@@ -262,7 +262,7 @@ class RigidStepper:
                                      moment=sum(cross(x[0] - p, x[2]) for x in g), speed=float(max(x[3] for x in g)), joints=jo))
 
 
-def simulate_rigid(model, shapes, laws, t_end, dt, h_max=2.5e-4, callback=None):
+def simulate_rigid(model, shapes, laws, t_end, dt, h_max=2.5e-4, callback=None, events=None):
     """Returns (Result, contacts, stepper). Frame.a, alpha, lam are means over the output interval centred on the frame.
     contacts[k][(i, j)] = (force on j, point, moment about that point) for frame k. stepper.shared[k] = (joints, pairs) whose
     loads are not determined by rigid body mechanics."""
@@ -285,21 +285,30 @@ def simulate_rigid(model, shapes, laws, t_end, dt, h_max=2.5e-4, callback=None):
     def close(k, S):
         T = max(acc["T"], 1e-300); a = np.zeros((len(M.bodies), 3)); al = np.zeros_like(a)
         for b in M.dyn_idx: c = M.col[b]; a[b], al[b] = acc["du"][c:c + 3] / T, acc["du"][c + 3:c + 6] / T
-        res.frames.append(Frame(k * dt, S, a, al, acc["L"] / T))
+        res.frames.append(Frame(k * dt, S, a, al, acc["L"] / T, off))
         contacts.append({q: (x[0] / T, S.r[q[1] if q[1] in M.col else q[0]] + x[2] / x[3], (x[1] - cross(x[2] / x[3], x[0])) / T) for q, x in acc["F"].items() if x[3] > 0})
-    acc = fresh(); t = 0.0; snap = st.copy(S)
+    ev = events; stop = False
+    if ev is not None: S = M.unpack(M.project(M._repack(ev.begin(S)), 0.0)); stop = ev.stopped is not None
+    acc = fresh(); t = 0.0; snap = st.copy(S); off = frozenset(M.off)
     for k in range(nf):                                                     # half interval before and after each frame
         halves = [1] if k == 0 else [0, 1]
         if k == nf - 1 and k > 0: halves = [0]
         for half in halves:
             end = k * dt + (dt / 2 if half else 0.0); n0 = 0
             while end - t > 1e-9 * dt:
-                adv = st.step(S, t, min(h0, end - t), rec); t += adv; n0 = n0 + 1 if adv == 0 else 0
+                adv = st.step(S, t, min(h0, end - t, max(ev.next_time() - t, 1e-12) if ev is not None else h0), rec); t += adv;
+                if ev is not None and adv > 0:                              # conditions are looked at after every step
+                    ev.check(S, t)
+                    if ev.next_time() <= t + 1e-12: S = M.unpack(M.project(M._repack(ev.fire(S, t)), t)); stop = ev.stopped is not None
+                    if stop: break
+                n0 = n0 + 1 if adv == 0 else 0
                 if n0 > 50: 
                     near = sorted({f"{M.bodies[P.i].name} and {M.bodies[P.j].name}" for P in st.contacts(S) if P.gap < 1e-5})
                     raise RuntimeError(f"the parts jam at t = {t:.4f} s: rigid parts cannot move on without overlapping ({'; '.join(near)}). Check clearances and motors.")
+            if stop: break
             t = end
             if half == 0 or k == 0:
+                off = frozenset(M.off)
                 snap = st.copy(S) if half == 0 else snap; pts, imp, J = st.last; ex = []
                 for c, P in enumerate(pts):
                     x = imp[3 * c:3 * c + 3]
@@ -307,6 +316,8 @@ def simulate_rigid(model, shapes, laws, t_end, dt, h_max=2.5e-4, callback=None):
                     stick = np.hypot(x[1], x[2]) < 0.999 * P.law["mu_s"] * x[0] and P.law["mu_s"] > 0
                     ex.append(((P.i, P.j), J[3 * c:3 * c + 3] if stick else (x @ J[3 * c:3 * c + 3])[None]))
                 st.shared.append(M.shared_load(snap, k * dt, ex))
+        if stop and half == 0: break                                        # stopped before this output time
         close(k, snap); acc = fresh()
+        if stop: break
         if callback is not None and callback(k * dt, t_end): res.cancelled = True; break
     return res, contacts, st

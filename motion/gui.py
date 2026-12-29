@@ -13,8 +13,9 @@ from pyvistaqt import QtInteractor
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg, NavigationToolbar2QT
 from matplotlib.figure import Figure
 
+from . import crashlog
 from .core import quat_to_mat
-from .dialogs import JointDialog, CouplingDialog, BushingDialog, SpringDialog, ForceDialog, ContactDialog, GravityDialog, PartDialog
+from .dialogs import JointDialog, CouplingDialog, BushingDialog, SpringDialog, ForceDialog, ContactDialog, GravityDialog, PartDialog, EventDialog, CollisionDialog
 from .engine import NativeEngine, Engine
 from .loads import export_loads
 from .project import Project
@@ -90,6 +91,7 @@ class MainWindow(W.QMainWindow):
         self.a_spring = self._act(tb, "Add spring / damper", self.add_spring, "act_add_spring")
         self.a_force = self._act(tb, "Add force / torque", self.add_force, "act_add_force")
         self.a_contact = self._act(tb, "Add contact", self.add_contact, "act_add_contact", "Let parts push on each other, with friction")
+        self.a_event = self._act(tb, "Add event", self.add_event, "act_add_event", "Switch a motor, force or joint when something happens")
         self.a_grav = self._act(tb, "Gravity", self.set_gravity, "act_gravity")
         tb.addSeparator()
         self.a_dof = self._act(tb, "Degrees of freedom", self.show_dof, "act_dof")
@@ -99,6 +101,7 @@ class MainWindow(W.QMainWindow):
         self.a_play = self._act(tb, "Play", self.toggle_play, "act_play")
         self.a_vec = self._act(tb, "Reaction vectors", self.toggle_vectors, "act_vectors"); self.a_vec.setCheckable(True)
         self.a_plot = self._act(tb, "Plots", lambda: self.plot_dock.setVisible(True), "act_plots")
+        self.a_coll = self._act(tb, "Collision check", self.check_collisions, "act_collisions", "Find overlaps between parts over the solved motion")
         self.a_csv = self._act(tb, "Export CSV", self.export_csv, "act_csv")
         self.a_loads = self._act(tb, "Export loads (FEA)", self.export_loads, "act_loads", "Forces, moments, points and inertia loads of every part over time")
 
@@ -180,9 +183,7 @@ class MainWindow(W.QMainWindow):
     def _msg(self, text, title="Motion Analysis"):
         """Errors: written to motion.log and the status bar; a modal box only when not in quiet (test) mode."""
         self.errors.append(text)
-        try:
-            with open("motion.log", "a", encoding="utf-8") as fh: fh.write(f"{title}: {text}\n")
-        except OSError: pass
+        crashlog.log(f"{title}: {text}")
         self.statusBar().showMessage(text.splitlines()[0], 10000)
         if not self.quiet: W.QMessageBox.warning(self, title, text)
 
@@ -190,9 +191,9 @@ class MainWindow(W.QMainWindow):
 
     def _update_actions(self):
         has = self.project is not None
-        for a in (self.a_save, self.a_joint, self.a_coup, self.a_spring, self.a_force, self.a_contact, self.a_grav, self.a_dof, self.a_solve): a.setEnabled(has)
+        for a in (self.a_save, self.a_joint, self.a_coup, self.a_spring, self.a_force, self.a_contact, self.a_event, self.a_grav, self.a_dof, self.a_solve): a.setEnabled(has)
         res = has and self.project.result is not None
-        for a in (self.a_play, self.a_vec, self.a_csv, self.a_loads): a.setEnabled(res)
+        for a in (self.a_play, self.a_vec, self.a_coll, self.a_csv, self.a_loads): a.setEnabled(res)
         self.slider.setEnabled(res)
 
     def _refresh_tree(self):
@@ -213,6 +214,10 @@ class MainWindow(W.QMainWindow):
         ft = W.QTreeWidgetItem(self.tree, [f"Forces ({len(sc.forces)})"])
         for f in sc.forces:
             it = W.QTreeWidgetItem(ft, [f"{f.name} ({f.kind})"]); it.setData(0, QtCore.Qt.UserRole, ("force", f.name))
+        if sc.events:
+            et = W.QTreeWidgetItem(self.tree, [f"Events ({len(sc.events)})"])
+            for e in sc.events:
+                a = e.action; it = W.QTreeWidgetItem(et, [f"{e.name}: {e.trigger['kind']} -> " + ("stop the study" if a["on"] == "study" else f"{a['target']} {a['op']}")]); it.setData(0, QtCore.Qt.UserRole, ("event", e.name))
         self.tree.expandAll()
         self._fill_targets()
 
@@ -406,6 +411,36 @@ class MainWindow(W.QMainWindow):
         dlg = ContactDialog(self, self._names(), next_name=self._next("Contact", sc.forces))
         if dlg.exec(): sc.forces.append(dlg.result()); self._refresh_tree()
 
+    def add_event(self):
+        sc = self.project.scene; dlg = EventDialog(self, sc, next_name=self._next("Event", sc.events))
+        if dlg.exec(): sc.events.append(dlg.result()); self._refresh_tree()
+
+    def _event_names(self, on, old, new):
+        """Events follow a renamed joint, force or event; new=None removes the events that used it."""
+        sc = self.project.scene; gone = []
+        for e in sc.events:
+            t, a = e.trigger, e.action; k = {"joint": "joint", "event": "event"}.get(on); hit = k and t["kind"] == k and t.get(k) == old; act = a["on"] in (("joint", "motor") if on == "joint" else (on,)) and a.get("target") == old
+            if (hit or act) and new is None: gone.append(e.name)
+            if hit and new: t[k] = new
+            if act and new: a["target"] = new
+        sc.events = [e for e in sc.events if e.name not in gone]
+        for n in gone: gone = gone + self._event_names("event", n, None)
+        return gone
+
+    def check_collisions(self):
+        dlg = CollisionDialog(self, self.project); dlg.show_hit.connect(self._show_overlap); dlg.setAttribute(QtCore.Qt.WA_DeleteOnClose); dlg.setStyleSheet(DARK); self.a_solve.setEnabled(False)
+        dlg.finished.connect(lambda _: self._update_actions()); dlg.show(); self.coll = dlg
+
+    def _show_overlap(self, h):
+        self.plotter.remove_actor("overlap", render=False)
+        for a in self.actors.values(): a.prop.opacity = 1.0 if h is None else 0.15
+        if h is not None:
+            self.set_frame(h["frame"]); m = pv.PolyData(h["verts"], np.column_stack([np.full(len(h["faces"]), 3), h["faces"]]).ravel())
+            self.plotter.add_mesh(m, color="#ff3b30", name="overlap", lighting=False, opacity=0.99, reset_camera=False, pickable=False)
+            # 0.99: drawn after the see-through parts, so they do not hide it
+            self.plotter.camera.focal_point = h["centre"]
+        self.plotter.render()
+
     def set_gravity(self):
         sc = self.project.scene
         old = next((f for f in sc.forces if f.kind == "gravity"), None)
@@ -430,6 +465,7 @@ class MainWindow(W.QMainWindow):
                 for c in sc.couplings:                       # couplings follow a renamed joint
                     if c.joint_a == d[1]: c.joint_a = j.name
                     if c.joint_b == d[1]: c.joint_b = j.name
+                self._event_names("joint", d[1], j.name)
                 sc.joints[k] = j; self._refresh_tree()
         elif d[0] == "coupling":
             k = next(i for i, c in enumerate(sc.couplings) if c.name == d[1])
@@ -441,7 +477,10 @@ class MainWindow(W.QMainWindow):
             k = next(i for i, f in enumerate(sc.forces) if f.name == d[1]); f = sc.forces[k]
             dlg = {"spring": lambda: SpringDialog(self, self._names(), f, self.request_pick), "applied": lambda: ForceDialog(self, self._names(), f),
                    "contact": lambda: ContactDialog(self, self._names(), f), "gravity": lambda: GravityDialog(self, f)}[f.kind]()
-            if dlg.exec(): sc.forces[k] = dlg.result(); self._refresh_tree()
+            if dlg.exec(): sc.forces[k] = dlg.result(); self._event_names("force", d[1], sc.forces[k].name); self._refresh_tree()
+        elif d[0] == "event":
+            k = next(i for i, e in enumerate(sc.events) if e.name == d[1]); dlg = EventDialog(self, sc, sc.events[k])
+            if dlg.exec(): sc.events[k] = dlg.result(); self._event_names("event", d[1], sc.events[k].name); self._refresh_tree()
 
     def _tree_menu(self, pos):
         it = self.tree.itemAt(pos)
@@ -458,9 +497,12 @@ class MainWindow(W.QMainWindow):
             sc.joints = [j for j in sc.joints if j.name != d[1]]
             gone = [c.name for c in sc.couplings if d[1] in (c.joint_a, c.joint_b)]
             sc.couplings = [c for c in sc.couplings if c.name not in gone]
+            gone += self._event_names("joint", d[1], None)
             if gone: self.statusBar().showMessage("Also removed: " + ", ".join(gone), 10000)
         elif d[0] == "coupling": sc.couplings = [c for c in sc.couplings if c.name != d[1]]
-        elif d[0] == "force": sc.forces = [f for f in sc.forces if f.name != d[1]]
+        elif d[0] in ("force", "event"):
+            setattr(sc, d[0] + "s", [f for f in getattr(sc, d[0] + "s") if f.name != d[1]]); gone = self._event_names(d[0], d[1], None)
+            if gone: self.statusBar().showMessage("Also removed: " + ", ".join(gone), 10000)
         self._refresh_tree()
 
     def show_dof(self):
@@ -476,6 +518,7 @@ class MainWindow(W.QMainWindow):
             txt += "\nZero reaction force/moment assigned in (redundant): " + ", ".join(f"{n} ({d} of {t} rows)" for n, (d, t) in rep.items())
             txt += "\nWhich joint of a dependent set is blamed follows the order the joints were added. Reactions there are not reliable; remove the redundancy (joints that lock less, such as inline or spherical) or choose bushings under Study."
         if res is not None:
+            if res.events: txt += "\nEvents:" + "".join(f"\n  t = {e['t']:.4f} s: {e['event']} ({e['action']})" for e in res.events[:100])
             for n in res.notes: txt += "\nNote: " + n
             if res.shared: txt += "\nLoads not determined by rigid body mechanics (one possible split is shown): " + ", ".join(res.shared)
             if res.impacts:
@@ -647,6 +690,7 @@ class MainWindow(W.QMainWindow):
 
 
 def main(argv=None):
+    crashlog.enable()
     app = W.QApplication(argv or sys.argv)
     win = MainWindow(); win.show()
     if len(app.arguments()) > 1: win.open_step(path=app.arguments()[1])

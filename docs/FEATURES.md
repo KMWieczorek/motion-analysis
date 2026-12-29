@@ -118,6 +118,16 @@ Sensors from results (max, min, average, RMS, value at time) with alert conditio
 
 ## 9. Other analyses
 
+Built: collision check over time (`motion/interference.py`): chosen parts, step range, first overlap only, volume and mean depth, marked in the 3D view. Looks at the
+output steps only. Overlaps thinner than 0.05 mm are ignored by default, because curved faces are triangles within 0.02 mm.
+
+Built: events (`motion/events.py`, pages `c_task_triggers`, `r_event_based_motion_view`, `r_feature_change_action_profiles`). Triggers: time, start or end of another event,
+joint angle or travel, distance between two points, part crossing a line, two parts overlapping; with delay, optionally repeating. Actions: motor on, off, change speed, move
+by, stop; force on, off, change; joint off, on; stop the study. Own choices, because the help does not say: 'off' lets a motor's joint move freely, 'stop' holds it; what is
+first switched 'on' is off before that; joints can be locked again only where their parts fit within 0.1 mm / 0.0001 rad. Conditions are looked at ten times per output step, then the
+moment is narrowed down (with rigid contact: exact to one internal step, 0.25 ms or less). Shorter crossings can be missed. Not built: chart view, acceleration servo, task table export.
+
+
 Built: reflected load (inertia or mass at the motor), plot category "Motor sizing". Own definition, because the help gives no formula: effort per unit of motor
 acceleration, which equals 2 x kinetic energy / speed^2 for a mechanism with one motor. SolidWorks also includes gravity, friction and applied forces; here these are
 left out (see the motor torque plot for them), so the numbers can differ from SolidWorks. Contacts and flexible joints are not included either.

@@ -9,6 +9,7 @@ from PySide6.QtCore import Qt, QPoint, QPointF
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from motion.gui import MainWindow
+from motion import crashlog; crashlog.enable()
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SHOTS = os.path.join(ROOT, "_shots"); os.makedirs(SHOTS, exist_ok=True)

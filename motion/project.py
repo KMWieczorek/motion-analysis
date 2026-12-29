@@ -38,13 +38,16 @@ class Project:
             p.com = g.com.tolist()
             p.inertia = (g.inertia_unit_density * p.density).tolist()
 
-    def prepare_collision(self):
-        """Fill scene.collision for every part used in a contact."""
+    def prepare_collision(self, extra=()):
+        """Fill scene.collision for every part used in a contact or an event, and for the parts named in extra."""
         sc = self.scene; need = set()
         for f in sc.forces:
             if f.kind == "contact":
                 for key in ("parts", "group_a", "group_b"): need.update(f.params.get(key) or [])
-        for n in need - set(sc.collision):
+        for e in sc.events:
+            if e.trigger["kind"] == "line": need.add(e.trigger["part"])
+            elif e.trigger["kind"] == "interference": need.update((e.trigger["part_a"], e.trigger["part_b"]))
+        for n in (need | set(extra)) - set(sc.collision):
             g = self.geom(n); v, t = g.collision_mesh()
             sc.collision[n] = {"v": v - g.com, "f": t}
 
