@@ -124,7 +124,7 @@ class ContactForce(Force):
                 wr = S.w[i] - S.w[j]
                 rad = 2 / 3 * math.sqrt(area / math.pi); wn = wr @ n
                 m = -math.copysign(self.mu(abs(wn) * rad) * Fn * rad, wn) * n
-                m = m - c * (X @ J @ X.T @ wr)                  # damping spread over the patch: stops rocking
+                if Fn > 0: m = m - c * min(1.0, Fn / (self.k * g ** self.e * L / area)) * (X @ J @ X.T @ wr)      # damping spread over the patch: stops rocking; fades out with the normal force, a contact cannot pull
                 F[i] += f; T[i] += cross(p - S.r[i], f) + m
                 F[j] -= f; T[j] -= cross(p - S.r[j], f) + m
                 tot += f; fr += f - Fn * n; mom += cross(p, f) + m; L = np.linalg.norm(f); wp += L * p; wt += L

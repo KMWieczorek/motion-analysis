@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import math
 
 import numpy as np
 
@@ -25,6 +26,9 @@ def part_loads(M, res, scene, joint_map, out):
             add(b, key, "coupling" if jt.kind == "coupler" else jt.kind, other, out.joint_point[:, k] if k is not None else R[:, b].copy(), F, Tc)
     for pair, F in out.contact_force.items():
         a, b = pair.split(" | "); P = out.contact_point[pair]; Mo = out.contact_moment[pair]
+        if pair in out.contact_com:                                          # means: each part gets the moment it really felt
+            for p, q, s, Tc in ((a, b, 1, out.contact_com[pair][0]), (b, a, -1, out.contact_com[pair][1])): add(name.index(p), pair, "contact", q, P, s * F, Tc)
+            continue
         for p, q, s in ((a, b, 1), (b, a, -1)): L.append(dict(part=p, source=pair, kind="contact", other=q, point=P, force=s * F, moment=s * Mo))
     fd = [f for f in scene.forces if f.kind in ("spring", "torsion", "applied")]; k = 0
     for q, f in enumerate(M.forces):
@@ -52,6 +56,17 @@ def balance(res, scene):
         for l in res.loads:
             if l["part"] == p.name: F = F + l["force"]; T = T + l["moment"] + np.cross(l["point"] - res.r[:, i], l["force"])
         out[p.name] = (float(np.linalg.norm(F, axis=1).max()), float(np.linalg.norm(T, axis=1).max()))
+    return out
+
+
+def unbalanced(res, scene, tol=1e-4):
+    """Check after every calculation: notes for parts whose loads do not fit their motion."""
+    out = []
+    for n, (f, m) in balance(res, scene).items():
+        i = res.body(n); L = [l for l in res.loads if l["part"] == n]; g = scene.part(n)
+        F = max([np.linalg.norm(l["force"], axis=1).max() for l in L] + [g.mass * np.linalg.norm(res.a[:, i], axis=1).max(), g.mass * float(np.linalg.norm(res.gravity))])
+        T = max([np.linalg.norm(l["moment"] + np.cross(l["point"] - res.r[:, i], l["force"]), axis=1).max() for l in L] + [np.linalg.norm(res.alpha[:, i], axis=1).max() * float(np.linalg.norm(g.inertia)), F * math.sqrt(float(np.trace(np.array(g.inertia))) / g.mass)])
+        if f > tol * F or m > tol * T: out.append(f"check failed: the loads on '{n}' do not balance its motion (left over: {f:.3g} N, {m:.3g} N m). Do not use these loads.")
     return out
 
 

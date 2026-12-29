@@ -377,6 +377,7 @@ class Joint:
     f_i: np.ndarray | None = None
     g_i: np.ndarray | None = None
     flex: object = None                # FlexibleJoint when the joint is a bushing
+    coord: object = None               # path joints: distance along the path
 
 
 # ---------------------------------------------------------------- forces
@@ -451,6 +452,17 @@ class FlexibleJoint(Force):
         self.phi0 = [np.zeros(c.rows) for c in constraints]       # as assembled: no preload
         self.fc = Compiled(constraints, np.cumsum([0] + [c.rows for c in constraints])[:-1])
         self.kk, self.cc = (np.concatenate([np.full(c.rows, float(x)) for c, x in zip(constraints, X)]) for X in (self.k, self.c))
+
+    def stiffness(self, x, E, S):
+        """Values per direction (rows of E, on body i) for every row, and the offsets for the pose S and the preload."""
+        pick = lambda key, n: float(np.broadcast_to(np.asarray(x.get(key, 0.0), float), 3)[n]); self.k, self.c, self.phi0 = [], [], []
+        for c in self.cs:
+            if isinstance(c, Dot1): v = E @ (S.A[c.i].T @ cross(S.A[c.j] @ c.b, S.A[c.i] @ c.a)); kind = "r"        # turning about v changes this row
+            elif isinstance(c, Dot2): v = E @ c.a; kind = "t"
+            else: self.k.append(float(np.max(x["kt"]))); self.c.append(float(np.max(x["ct"]))); self.phi0.append(c.phi(S, 0.0)); continue
+            n = int(np.argmax(np.abs(v))); k = max(pick("k" + kind, n), 1e-9); self.k.append(k); self.c.append(pick("c" + kind, n))
+            self.phi0.append(c.phi(S, 0.0) + np.sign(v[n]) * pick("f" + kind, n) / k)
+        self.kk, self.cc = (np.concatenate([np.full(c.rows, float(y)) for c, y in zip(self.cs, X)]) for X in (self.k, self.c))
 
     def lam(self, S, t):
         out = []
@@ -544,12 +556,15 @@ class Model:
         return si, sj, bi.local_vec(h), bi.local_vec(f), bi.local_vec(g), bj.local_vec(h), bj.local_vec(f), bj.local_vec(g)
 
     def _add_joint(self, jt):
-        """self.flex = (kt, ct, kr, cr) makes the joints added next flexible; motors stay rigid."""
+        """self.flex = dict(kt, ct, kr, cr, ft, fr) makes the joints added next flexible; motors stay rigid. The values are numbers, or lists for the
+        directions f, g and axis of the joint (world X, Y, Z for a joint without an axis). ft, fr: preload force and torque on part B."""
         self.joints.append(jt)
         if self.flex and jt.kind not in ("gear", "rack", "coupler"):
             soft = [c for c in jt.constraints if c is not jt.driver and not isinstance(c, Coupler)]
-            jt.flex = self.add_force(FlexibleJoint(soft, *self.flex))
-            S = self._state0(); jt.flex.phi0 = [c.phi(S, 0.0) for c in soft]
+            S = self._state0(); x = self.flex; A = S.A[jt.i]; E = np.array([jt.f_i, jt.g_i, jt.axis_i]) if jt.axis_i is not None else A.T      # rows: directions on body i
+            if any(np.ndim(x.get(k, 0)) for k in ("kt", "ct", "ft")):
+                new = [q for c in soft for q in ([Dot2(c.i, e, c.si, c.j, c.sj) for e in E] if isinstance(c, Spherical) else [c])]; jt.constraints = new + [c for c in jt.constraints if c not in soft]; soft = new
+            jt.flex = self.add_force(FlexibleJoint(soft, 0.0, 0.0, 0.0, 0.0)); jt.flex.stiffness(x, E, S)
             self.constraints.extend(c for c in jt.constraints if c not in soft)
         else:
             self.constraints.extend(jt.constraints)
@@ -679,12 +694,38 @@ class Model:
         elif kind == "inplane": cs = [Dot2(i, hi, si, j, sj)]
         elif kind == "inline": cs = [Dot2(i, fi, si, j, sj), Dot2(i, gi, si, j, sj)]
         elif kind == "parallel": cs = par()
+        elif kind == "angle":
+            b = np.asarray(axis2, float) / np.linalg.norm(axis2); c = float(bi.A @ hi @ b)
+            if abs(c) > 0.9998: raise ValueError(f"joint '{name}': the two axes are almost parallel; use a parallel joint")
+            cs = [Dot1(i, hi, j, bj.local_vec(b), c)]
         elif kind == "perpendicular":
             b = np.asarray(axis2, float) / np.linalg.norm(axis2)
             if abs(bi.A @ hi @ b) > 1e-3: raise ValueError(f"joint '{name}': the two axes are not at right angles")
             cs = [Dot1(i, hi, j, bj.local_vec(b))]
         else: raise ValueError(kind)
         return self._add_joint(Joint(name, kind, i, j, cs, si, sj, hi, None, fi, gi))
+
+    def add_distance(self, name, bi, bj, point, point2):
+        """The distance between a point of i and point2 of j stays as drawn."""
+        from .path import PointDistance
+        L = float(np.linalg.norm(np.subtract(point2, point)))
+        if L < 1e-6: raise ValueError(f"joint '{name}': the two points are the same; use a spherical joint")
+        si, sj = bi.local_point(point), bj.local_point(point2)
+        return self._add_joint(Joint(name, "distance", bi.index, bj.index, [PointDistance(bi.index, si, bj.index, sj, L)], si, sj))
+
+    def add_path(self, name, bi, bj, point, points, closed=False, follow=False, up=None, motor=None):
+        """The point of j stays on the curve through `points` (world, start pose) on i. follow: j keeps its direction to the curve; up: and does not
+        roll against this direction of i. motor: distance along the curve (m) from the start pose."""
+        from .path import AlongPath, OnPath, Path, PathCoord, PathDriver
+        pt = Path([bi.local_point(p) for p in points], closed); s0 = pt.nearest(bi.local_point(point)); u = bi.A @ pt.at(s0)[1]; u /= np.linalg.norm(u)
+        x = self._coord(PathCoord(pt, bi.index, bj.index, bj.local_point(point), s0)); cs = [OnPath(x)]
+        if follow: cs.append(AlongPath(x, bj.local_vec(u)))
+        if follow and up is not None:
+            side = cross(u, np.asarray(up, float)); n = np.linalg.norm(side)
+            if n < 1e-3 * np.linalg.norm(up): raise ValueError(f"path '{name}': the path starts along the up direction")
+            cs.append(Dot1(bi.index, bi.local_vec(np.asarray(up, float) / np.linalg.norm(up)), bj.index, bj.local_vec(side / n)))
+        drv = PathDriver(x, motor) if motor is not None else None
+        return self._add_joint(Joint(name, "path", bi.index, bj.index, cs + ([drv] if drv else []), bi.local_point(point), bj.local_point(point), None, drv, coord=x))
 
     def add_screw(self, name, bi, bj, point, axis, lead, motor=None):
         """lead: advance of j along the axis per turn (m), positive = right-hand thread. motor drives the rotation."""
@@ -1130,6 +1171,7 @@ class Result:
         if c is None:
             raise ValueError("joint has no motor")
         r0 = m.row0[m.constraints.index(c)]
+        if joint.kind == "path": return np.array([-fr.lam[r0] / joint.coord.geom(fr.S)[5] for fr in self.frames])
         out = []
         for fr in self.frames:
             lam = fr.lam[r0:r0 + 1]
@@ -1142,6 +1184,7 @@ class Result:
 
     def joint_motion(self, joint: Joint):
         """(displacement from the start pose, rate) of j against i: rotation about the axis, or travel for a prismatic joint."""
+        if joint.kind == "path": return np.array([joint.coord.value(f.S) for f in self.frames]), np.array([joint.coord.rate(f.S) for f in self.frames])
         F = self.frames; i, j = joint.i, joint.j; S0 = F[0].S
         h = np.array([f.S.A[i] @ joint.axis_i for f in F])
         if joint.kind == "prismatic":

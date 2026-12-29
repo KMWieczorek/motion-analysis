@@ -9,16 +9,35 @@ from PySide6.QtCore import QTimer, Signal
 from PySide6 import QtCore, QtWidgets as W
 
 from .events import SHAPES
+from .core import perpendicular_pair
 from .engine import exponents
 from .friction import FIELDS, JointFriction
 from .functions import SEGMENTS
 from .interference import Checker
-from .scene import LIMITS, EventDef, GroupDef, JointDef, MotorDef, ForceDef, CouplingDef, GROUND, JOINT_KINDS, MOTOR_JOINTS, COUPLING_KINDS, BUSHING, MOTOR_KINDS, QUANTITIES, FORCE_PROFILES, force_function
+from .path import Path
+from .scene import LIMITS, LINEAR, EventDef, GroupDef, JointDef, MotorDef, ForceDef, CouplingDef, GROUND, JOINT_KINDS, MOTOR_JOINTS, COUPLING_KINDS, BUSHING, MOTOR_KINDS, QUANTITIES, FORCE_PROFILES, force_function
 
 
 def _spin(lo=-1e9, hi=1e9, val=0.0, dec=6, suffix=""):
     s = W.QDoubleSpinBox(); s.setRange(lo, hi); s.setDecimals(dec); s.setValue(val); s.setSuffix(suffix)
     s.setKeyboardTracking(False); return s
+
+
+def read_table(name, columns):
+    """Numbers from a text file: one row per line, separated by commas, semicolons, tabs or spaces. Lines before the first number row are skipped."""
+    out = []
+    for n, l in enumerate(open(name, encoding="utf-8-sig"), 1):
+        l = l.split("#")[0].strip()
+        if not l: continue
+        w = l.replace(";", " ").replace("\t", " ").split() if ";" in l or "," not in l else l.split(",")
+        try: r = [float(x.replace(",", ".")) for x in w if x.strip()]
+        except ValueError:
+            if out: raise ValueError(f"line {n} is not a row of numbers: {l[:40]}")
+            continue
+        if len(r) < columns: raise ValueError(f"line {n} has {len(r)} numbers, {columns} are needed")
+        out.append(r[:columns])
+    if len(out) < 2: raise ValueError("fewer than two rows of numbers")
+    return np.array(out)
 
 
 class Vec3(W.QWidget):
@@ -43,31 +62,50 @@ HELP = {"revolute": "Hinge: turns about the axis.", "prismatic": "Slides along t
         "spherical": "Ball joint.", "fixed": "No relative motion.", "universal": "Cardan joint between shaft A (axis) and shaft B (second axis).",
         "screw": "Turns about the axis and advances by the lead per turn.", "planar": "Two flat faces stay flush; axis = face normal.",
         "inplane": "Point of B stays in a plane of A; axis = plane normal.", "inline": "Point of B stays on a line of A.",
-        "parallel": "Axis of B stays parallel to the axis of A.", "perpendicular": "Second axis (on B) stays at right angles to the axis (on A)."}
+        "parallel": "Axis of B stays parallel to the axis of A.", "perpendicular": "Second axis (on B) stays at right angles to the axis (on A).", "angle": "The angle between the axis (on A) and the second axis (on B) stays as drawn.",
+        "distance": "The distance between a point of A and a point of B stays as drawn.", "path": "The point of B stays on a curve of A: an edge, or points from a file."}
 
 
 class BushingBox(W.QGroupBox):
-    """Stiffness and damping of a flexible joint."""
+    """Stiffness, damping and preload of a flexible joint, the same in all directions or for each one."""
+    ROWS = (("kt", "Stiffness", " N/mm", 1e3, (1e-3, 1e12, 3)), ("ct", "Damping", " N·s/mm", 1e3, (0, 1e12, 4)), ("kr", "Rotational stiffness", " N·m/deg", math.degrees(1), (0, 1e12, 4)),
+            ("cr", "Rotational damping", " N·m·s/deg", math.degrees(1), (0, 1e12, 5)), ("ft", "Preload force on B", " N", 1.0, (-1e12, 1e12, 4)), ("fr", "Preload torque on B", " N·m", 1.0, (-1e12, 1e12, 5)))
+
     def __init__(self, title, vals=None, checkable=True):
-        super().__init__(title); self.setCheckable(checkable); f = W.QFormLayout(self); d = math.degrees(1)
-        self.kt = _spin(1e-3, 1e12, 0, 3, " N/mm"); self.ct = _spin(0, 1e12, 0, 4, " N·s/mm")
-        self.kr = _spin(0, 1e12, 0, 4, " N·m/deg"); self.cr = _spin(0, 1e12, 0, 5, " N·m·s/deg")
-        self.u = {"kt": (self.kt, 1e3), "ct": (self.ct, 1e3), "kr": (self.kr, d), "cr": (self.cr, d)}      # SI per display unit
-        for k, lab in (("kt", "Stiffness"), ("ct", "Damping"), ("kr", "Rotational stiffness"), ("cr", "Rotational damping")):
-            self.u[k][0].setObjectName(f"bush_{k}"); f.addRow(lab, self.u[k][0])
-        self.set(vals or BUSHING)
+        super().__init__(title); self.setCheckable(checkable); f = self.f = W.QFormLayout(self); self.w = {}
+        self.each = W.QCheckBox("Different in each direction, with preload"); self.each.setObjectName("bush_each"); f.addRow(self.each)
+        self.dirs = W.QLabel(); self.dirs.setWordWrap(True); f.addRow(self.dirs)
+        for k, lab, suf, u, (lo, hi, dec) in self.ROWS:
+            h = W.QWidget(); l = W.QHBoxLayout(h); l.setContentsMargins(0, 0, 0, 0); ws = [_spin(lo, hi, 0, dec, suf) for _ in range(3)]
+            for n, w in enumerate(ws): w.setObjectName(f"bush_{k}" + (f"_{n}" if n else "")); l.addWidget(w)
+            f.addRow(lab, h); self.w[k] = (h, ws, u); setattr(self, k, ws[0])
+        self.set(vals or BUSHING); self.each.setChecked(any(np.ndim(v) for v in (vals or {}).values())); self.each.toggled.connect(self.show_rows); self.show_rows()
         if checkable: self.setChecked(bool(vals))
 
-    def set(self, v):
-        for k, (w, s) in self.u.items(): w.setValue(v[k] / s)
+    def show_rows(self, *_):
+        e = self.each.isChecked(); on = not self.isCheckable() or self.isChecked(); self.each.setVisible(on); self.dirs.setVisible(on and e)
+        for k, (h, ws, _) in self.w.items():
+            self.f.setRowVisible(h, on and (e or k not in ("ft", "fr")))
+            for w in ws[1:]: w.setVisible(on and e)
 
-    def get(self): return {k: w.value() * s for k, (w, s) in self.u.items()}
+    def axes(self, h):
+        """Names the directions of the three values. h: joint axis, None for joints without one (world axes)."""
+        t = lambda v: "(" + ", ".join(f"{x + 0.0:.3g}" for x in v) + ")"
+        if h is None or not np.linalg.norm(h): self.dirs.setText("Values along world X, Y, Z."); return
+        h = np.array(h, float) / np.linalg.norm(h); a, b = perpendicular_pair(h); self.dirs.setText(f"Values along {t(a)}, {t(b)} and {t(h)}, turning with part A.")
+
+    def set(self, v):
+        for k, (_, ws, s) in self.w.items():
+            for w, x in zip(ws, np.broadcast_to(np.asarray(v.get(k, 0.0), float), 3)): w.setValue(x / s)
+
+    def get(self):
+        e = self.each.isChecked(); return {k: [w.value() * s for w in ws] if e else ws[0].value() * s for k, (_, ws, s) in self.w.items() if e or k not in ("ft", "fr")}
 
 
 class FrictionBox(W.QGroupBox):
     """Friction of a joint; the dimensions depend on the joint type (friction.FIELDS)."""
-    LABEL = {"radius": {"revolute": "Pin radius", "cylindrical": "Pin radius", "spherical": "Ball radius", "planar": "Face radius (turning on the spot)"},
-             "length": {"revolute": "Bearing length", "cylindrical": "Bearing length", "prismatic": "Guide length"}, "thrust_radius": {"revolute": "Radius of the axial face"}, "width": {"prismatic": "Guide width"}}
+    LABEL = {"radius": {"revolute": "Pin radius", "cylindrical": "Pin radius", "spherical": "Ball radius", "planar": "Face radius (turning on the spot)", "universal": "Pin radius (cross)"},
+             "length": {"revolute": "Bearing length", "cylindrical": "Bearing length", "prismatic": "Guide length", "universal": "Pin length (cross)"}, "thrust_radius": {"revolute": "Radius of the axial face"}, "width": {"prismatic": "Guide width"}}
 
     def __init__(self, vals=None):
         super().__init__("Friction in this joint"); self.setCheckable(True); self.f = W.QFormLayout(self); v = vals or {}
@@ -218,7 +256,15 @@ class JointDialog(W.QDialog):
         f.addRow("Part A (reference)", self.a); f.addRow("Part B (reactions reported on B)", self.b)
         f.addRow("Point (world)", self.point); f.addRow("Axis (world)", self.axis); f.addRow(pick)
         self.axis2 = Vec3((0, 0, 1), name="axis2"); self.axis2_l = W.QLabel("Second axis (on B, world)"); f.addRow(self.axis2_l, self.axis2)
-        self.lead = _spin(val=5.0, suffix=" mm/turn"); self.lead.setObjectName("joint_lead"); self.lead_l = W.QLabel("Lead (+ = right-hand)"); f.addRow(self.lead_l, self.lead)
+        self.point2 = Vec3(name="point2", suffix=" mm"); self.point2_l = W.QLabel("Point on B (world)"); f.addRow(self.point2_l, self.point2)
+        self.path = dict(joint.path) if joint and joint.path else None; self.pbox = W.QGroupBox("Path on part A"); pl = W.QFormLayout(self.pbox); f.addRow(self.pbox); self.path_l = W.QLabel(); self.path_l.setObjectName("path_info"); pl.addRow(self.path_l)
+        self.path_pick = W.QPushButton("Pick an edge in the 3D view…"); self.path_pick.setObjectName("path_pick"); self.path_pick.clicked.connect(self._pick_path); pl.addRow(self.path_pick)
+        self.path_file = W.QPushButton("Load points from a file (x, y, z in mm)…"); self.path_file.setObjectName("path_file"); self.path_file.clicked.connect(lambda: self.load_path()); pl.addRow(self.path_file)
+        self.closed = W.QCheckBox("Closed curve"); self.follow = W.QCheckBox("Part B follows the direction of the path"); self.roll = W.QCheckBox("and does not roll against the up direction"); self.up = Vec3((0, 0, 1), name="path_up")
+        for w, n in ((self.closed, "path_closed"), (self.follow, "path_follow"), (self.roll, "path_roll"), (self.up, "path_up")): w.setObjectName(n); pl.addRow("Up (world)", w) if w is self.up else pl.addRow(w)
+        if self.path: self.closed.setChecked(self.path.get("closed", False)); self.follow.setChecked(self.path.get("follow", False)); self.roll.setChecked(self.path.get("up") is not None); self.up.set(self.path.get("up") or (0, 0, 1))
+        for w in (self.follow, self.roll, self.closed): w.toggled.connect(self._refresh)
+        self.pl = pl; self.lead = _spin(val=5.0, suffix=" mm/turn"); self.lead.setObjectName("joint_lead"); self.lead_l = W.QLabel("Lead (+ = right-hand)"); f.addRow(self.lead_l, self.lead)
         self.help = W.QLabel(); self.help.setWordWrap(True); f.insertRow(2, self.help)
         self.bush = BushingBox("Flexible joint (bushing)", joint.bushing if joint else None); self.bush.setObjectName("bushing_group")
         self.mbox = W.QGroupBox("Motor on this joint"); self.mbox.setCheckable(True); self.mbox.setChecked(False); self.mbox.setObjectName("motor_group")
@@ -257,17 +303,22 @@ class JointDialog(W.QDialog):
             self.kind.setCurrentText(joint.kind); self.a.setCurrentText(joint.a); self.b.setCurrentText(joint.b)
             self.point.set(np.array(joint.point) * 1e3); self.axis.set(joint.axis)
             if joint.axis2: self.axis2.set(joint.axis2)
+            if joint.point2: self.point2.set(np.array(joint.point2) * 1e3)
             if joint.kind == "screw": self.lead.setValue(joint.lead * 1e3)
             if joint.motor: self._load_motor(joint)
         self._refresh()
 
-    def _rot(self): return self.kind.currentText() != "prismatic"
+    def _rot(self): return self.kind.currentText() not in LINEAR
 
     def _refresh(self):
         self.err.clear(); kd = self.kind.currentText(); can = kd in MOTOR_JOINTS; self.help.setText(HELP[kd])
-        for w in (self.axis2, self.axis2_l): w.setVisible(kd in ("universal", "perpendicular"))
+        for w in (self.axis2, self.axis2_l): w.setVisible(kd in ("universal", "perpendicular", "angle"))
         for w in (self.lead, self.lead_l): w.setVisible(kd == "screw")
-        for w in self.bush.findChildren(W.QWidget): w.setVisible(self.bush.isChecked())
+        for w in (self.point2, self.point2_l): w.setVisible(kd == "distance")
+        self.pbox.setVisible(kd == "path"); self.pl.setRowVisible(self.roll, self.follow.isChecked()); self.pl.setRowVisible(self.up, self.follow.isChecked() and self.roll.isChecked()); self.bush.setVisible(kd != "path")
+        if self.path is None: self.path_l.setText("No path yet.")
+        else: p = np.array(self.path["points"]); self.path_l.setText(f"{len(p)} points, length {np.linalg.norm(np.diff(np.vstack([p, p[:1]]) if self.closed.isChecked() else p, axis=0), axis=1).sum() * 1e3:.3f} mm")
+        self.bush.show_rows(); self.bush.axes(None if kd in ("spherical", "distance") else (0, 0, 1) if kd == "fixed" else self.axis.get())
         self.fric.show_for(kd); self.lim.show_for(kd)
         self.mbox.setEnabled(can)
         if not can: self.mbox.setChecked(False)
@@ -288,6 +339,11 @@ class JointDialog(W.QDialog):
             m = self.result().motor
             if m: m.function().value(0.0)
             j = self.result()
+            if j.kind == "path":
+                if self.path is None: raise ValueError("pick an edge or load points first")
+                pt = Path(self.path["points"], self.closed.isChecked()); d = np.linalg.norm(pt.at(pt.nearest(np.array(j.point)))[0] - j.point)
+                if d > 1e-4: raise ValueError(f"the point of B is {d * 1e3:.3g} mm away from the path. The nearest point on the path is " + ", ".join(f"{x * 1e3 + 0.0:.4f}" for x in pt.at(pt.nearest(np.array(j.point)))[0]) + " mm")
+            if j.kind == "distance" and np.allclose(j.point, j.point2, atol=1e-6): raise ValueError("the two points are the same")
             if j.friction: JointFriction(j, j.friction)
             for k in ("turn", "slide"):
                 lo, hi = (j.limits or {}).get(k) or (None, None); lo, hi = -math.inf if lo is None else lo, math.inf if hi is None else hi
@@ -299,6 +355,25 @@ class JointDialog(W.QDialog):
     def _pick(self):
         if self.request_pick:
             self.hide(); self.request_pick(self._picked)
+
+    def set_path(self, points, closed):
+        self.path = dict(points=np.asarray(points).tolist()); self.closed.setChecked(bool(closed)); self._refresh()
+
+    def _pick_path(self):
+        if not self.request_pick: return
+        def done(found, part):
+            if found is not None:
+                self.set_path(*found)
+                if part and part != self.b.currentText(): self.a.setCurrentText(part)
+            self.show(); self.raise_()
+        self.hide(); self.request_pick(done, edge=True)
+
+    def load_path(self, name=None):
+        if name is None: name, _ = W.QFileDialog.getOpenFileName(self, "Points of the path", "", "Text (*.csv *.txt);;All files (*)")
+        if not name: return
+        try: P = read_table(name, 3) * 1e-3
+        except (OSError, ValueError) as ex: self.err.setText(f"File not usable: {ex}"); return
+        c = np.linalg.norm(P[0] - P[-1]) < 1e-9 and len(P) > 3; self.set_path(P[:-1] if c else P, c)
 
     def _picked(self, info, part):
         if info is not None:
@@ -312,8 +387,8 @@ class JointDialog(W.QDialog):
 
     def _load_motor(self, joint):
         m = joint.motor; self.mbox.setChecked(True); self.mkind.setCurrentText(m.kind); p = m.params
-        a = 180 / math.pi if joint.kind != "prismatic" else 1e3
-        if m.kind == "constant": self.p_speed.setValue(p["speed"] * (60 / (2 * math.pi) if joint.kind != "prismatic" else 1e3))
+        a = 180 / math.pi if joint.kind not in LINEAR else 1e3
+        if m.kind == "constant": self.p_speed.setValue(p["speed"] * (60 / (2 * math.pi) if joint.kind not in LINEAR else 1e3))
         elif m.kind == "oscillating":
             self.p_amp.setValue(p["amplitude"] * a); self.p_freq.setValue(p["freq_hz"]); self.p_phase.setValue(math.degrees(p.get("phase", 0))); self.p_off.setValue(p.get("offset", 0) * a)
         elif m.kind == "distance": self.p_disp.setValue(p["displacement"] * a); self.p_t0.setValue(p["start"]); self.p_dur.setValue(p["duration"])
@@ -332,8 +407,9 @@ class JointDialog(W.QDialog):
         ax = np.array(self.axis.get(), float)
         return JointDef(self.name.text().strip() or "Joint", self.kind.currentText(), self.a.currentText(), self.b.currentText(),
                         (np.array(self.point.get()) * 1e-3).tolist(), (ax / np.linalg.norm(ax)).tolist() if np.linalg.norm(ax) else [0, 0, 1], motor,
-                        self.axis2.get() if self.kind.currentText() in ("universal", "perpendicular") else None,
-                        self.lead.value() * 1e-3 if self.kind.currentText() == "screw" else 0.0, self.bush.get() if self.bush.isChecked() else None, self.fric.get(self.kind.currentText()), self.lim.get(self.kind.currentText()))
+                        self.axis2.get() if self.kind.currentText() in ("universal", "perpendicular", "angle") else None,
+                        self.lead.value() * 1e-3 if self.kind.currentText() == "screw" else 0.0, self.bush.get() if self.bush.isChecked() and self.kind.currentText() != "path" else None, self.fric.get(self.kind.currentText()), limits=self.lim.get(self.kind.currentText()), point2=(np.array(self.point2.get()) * 1e-3).tolist() if self.kind.currentText() == "distance" else None,
+                        path=dict(points=self.path["points"], closed=self.closed.isChecked(), follow=self.follow.isChecked(), up=self.up.get() if self.follow.isChecked() and self.roll.isChecked() else None) if self.path and self.kind.currentText() == "path" else None)
 
 
 class CouplingDialog(W.QDialog):
@@ -346,7 +422,7 @@ class CouplingDialog(W.QDialog):
 
     def __init__(self, parent, joints, c: CouplingDef | None = None, next_name="Coupling1"):
         super().__init__(parent); self.setWindowTitle("Gear / cam / coupling"); self.setObjectName("CouplingDialog"); self.kinds = {j.name: j.kind for j in joints}
-        f = W.QFormLayout(self); rot = [j.name for j in joints if j.kind in ("revolute", "screw")]; lin = [j.name for j in joints if j.kind == "prismatic"]
+        f = W.QFormLayout(self); rot = [j.name for j in joints if j.kind in ("revolute", "screw")]; lin = [j.name for j in joints if j.kind in LINEAR]
         self._names = {"gear": ([j.name for j in joints if j.kind == "revolute"],) * 2, "rack": ([j.name for j in joints if j.kind == "revolute"], lin), "ratio": (rot + lin, rot + lin), "cam": (rot, lin + rot)}
         self.name = W.QLineEdit(c.name if c else next_name); self.name.setObjectName("coupling_name")
         self.kind = W.QComboBox(); self.kind.setObjectName("coupling_kind"); self.kind.addItems([self.LABEL[k] for k in COUPLING_KINDS])
@@ -738,7 +814,7 @@ class EventDialog(W.QDialog):
     def k(self): return list(self.TR)[self.tr.currentIndex()]
     def on(self): return list(self.AC)[self.ac.currentIndex()]
     def _key(self, c, table): return table[c.currentIndex()][0] if 0 <= c.currentIndex() < len(table) else None
-    def _lin(self, n): return any(j.name == n and j.kind == "prismatic" for j in self.sc.joints)
+    def _lin(self, n): return any(j.name == n and j.kind in LINEAR for j in self.sc.joints)
 
     def _trig(self): self.when.clear(); self.when.addItems([t for _, t in self.WHEN.get(self.k(), ())]); self._refresh()
 

@@ -43,7 +43,7 @@ class JointLimit:
         n = jt.name
         if what not in LIMITS.get(jt.kind, ()): raise ValueError(f"joint '{n}': a {jt.kind} joint has no {what} limit")
         if not 0 <= e <= 1: raise ValueError(f"joint '{n}': the bounce must be between 0 and 1")
-        self.jt, self.what = jt, what; self.x = M.rot_coord(jt) if what == "turn" else M.trans_coord(jt)
+        self.jt, self.what = jt, what; self.x = jt.coord or (M.rot_coord(jt) if what == "turn" else M.trans_coord(jt))
         self.lo, self.hi = -math.inf if lo is None else lo, math.inf if hi is None else hi
         if self.lo > 1e-9 or self.hi < -1e-9: raise ValueError(f"joint '{n}': the start position (0) is outside the limits")
         if self.lo >= self.hi: raise ValueError(f"joint '{n}': the lower limit must be below the upper one")
@@ -59,7 +59,7 @@ class JointLimit:
             if driven:
                 if g * self.ell < -1e-6: raise RuntimeError(f"the motor drives joint '{jt.name}' beyond its limit")
                 continue
-            out.append(Point(jt.i, jt.j, S.r[jt.j] + S.A[jt.j] @ jt.s_j, s * (S.A[jt.i] @ jt.axis_i), g * self.ell, self.law, (self, s)))
+            out.append(Point(jt.i, jt.j, S.r[jt.j] + S.A[jt.j] @ jt.s_j, s * (S.A[jt.i] @ jt.axis_i if jt.axis_i is not None else self.x.geom(S)[4]), g * self.ell, self.law, (self, s)))
         return out
 
 
@@ -291,15 +291,13 @@ class RigidStepper:
             else: self.impact(S, t, pts, J, v, u); return 0.0
         mu = np.array([P.law["mu_s"] if np.hypot(*v[c, 1:]) < P.law["v_slide"] else P.law["mu_d"] for c, P in enumerate(pts)])
         b = np.array([-2 * max(P.gap, 0) / h for P in pts])
-        for again in range(2 if self.damped else 1):                        # dampers: once more with the mean speeds of the step
-            if again: self.set_vel(mid, (u + un) / 2)
+        for again in range(4):
+            if again and self.damped: self.set_vel(mid, (u + un) / 2)
             self.setup(mid, t + h / 2); jl = {}
             if self.fs is not None and self.fs.n: un, L, r, f = self.solve_joints(u + h * self.Mi @ self.fr, self.vel, J, b, mu, h); jl = self.fs.loads(f)
             else: un, L, r = self.solve(u + h * self.Mi @ self.fr, self.vel, J, b, mu)
-        k = 0
-        for c in M.constraints:                                             # tooth flank for the next step
-            if isinstance(c, GearMesh): c.orient(L[k:k + 1])
-            k += c.rows
+            turn = [c for c, k in zip(M.constraints, M.row0) if isinstance(c, GearMesh) and again < 3 and c.orient(L[k:k + 1])]
+            if not turn and (again or not self.damped): break               # again: load on the other tooth flank, or dampers with the mean speeds of the step
         C = M.compiled; ml = [np.zeros((0, 6))] * 2; rest = {}                    # joint impulses on the bodies, about their centres of mass
         if C.all: _, Bi, Bj, _, _ = C.eval(mid, t + h / 2); x = L[:len(Bi), None]; ml = [-Bi * x, -Bj * x]
         for c, r0 in C.rest: rest[id(c)] = [(bi, -blk.T @ L[r0:r0 + c.rows]) for bi, blk in c.blocks(mid, t + h / 2)]
@@ -311,7 +309,8 @@ class RigidStepper:
                 l, s = P.stop; n = l.jt.name; x = s * l.ell * r[3 * c]; got = dict(rest.get(n, [])); self.stop[n, l.what] = x
                 for bi, row in l.x.jac(mid): got[bi] = got.get(bi, 0) + x * row
                 rest[n] = [(bi, got[bi]) for bi in (l.jt.j, l.jt.i)]
-        self.on_bodies = (*ml, rest); self.on_joints = {}
+        self.on_bodies = (*ml, rest); self.on_joints = {}; self.dL = np.zeros((len(M.bodies), 3))
+        for b in M.dyn_idx: c = M.col[b]; I = mid.A[b] @ M.bodies[b].inertia @ mid.A[b].T; self.dL[b] = I @ (un - u)[c + 3:c + 6] + h * cross(mid.w[b], I @ mid.w[b])      # change of angular momentum
         for jt, own, ids in self.parts_of:                                              # load on body j about the joint point, world and joint axes
             x = sum((ml[s][rows].sum(axis=0) for s, rows in own), np.zeros(6)) + sum((f for n in ids for bi, f in rest.get(n, []) if bi == jt.j), np.zeros(6)); A = mid.A[jt.i]
             y = x[3:] - cross(mid.A[jt.j] @ jt.s_j, x[:3]); E = np.array([A @ jt.f_i, A @ jt.g_i, A @ jt.axis_i]) if jt.axis_i is not None else np.eye(3)
@@ -360,11 +359,12 @@ def simulate_rigid(model, shapes, laws, t_end, dt, h_max=2.5e-4, callback=None, 
         if P.gap < -1e-5 and not P.stop: raise ValueError(f"parts '{M.bodies[P.i].name}' and '{M.bodies[P.j].name}' already overlap by {-P.gap * 1e3:.3g} mm at the start. Rigid contact cannot start from an overlap.")
     nf = int(round(t_end / dt)) + 1; sub = max(1, math.ceil(dt / 2 / h_max)); h0 = dt / 2 / sub
     contacts = []; acc = None; st.shared = []; st.stops = []; names = {j.name: j for j in M.joints}
-    def fresh(): return dict(T=0.0, du=np.zeros(M.nd), L=np.zeros(M.m), F={}, J={}, B=None, R={}, S={}, X=None, JM={})
+    def fresh(): return dict(T=0.0, du=np.zeros(M.nd), L=np.zeros(M.m), F={}, J={}, B=None, R={}, S={}, X=None, JM={}, dL=np.zeros((len(M.bodies), 3)))
     def rec(h, du, L, pts, r, R, jl):
         for n, (P, f, mo) in jl.items(): x = acc["J"].setdefault(n, [np.zeros(3), np.zeros(3)]); x[0] += h * f; x[1] += h * mo
         Bi, Bj, rest = st.on_bodies; acc["B"] = [Bi, Bj] if acc["B"] is None else [acc["B"][0] + Bi, acc["B"][1] + Bj]
         for key, l in rest.items(): old = acc["R"].get(key); acc["R"][key] = l if old is None else [(b, f + g) for (b, f), (_, g) in zip(old, l)]
+        acc["dL"] += st.dL
         for key, x in st.on_joints.items(): acc["JM"][key] = acc["JM"].get(key, 0.0) + x
         for key, x in st.stop.items(): acc["S"][key] = acc["S"].get(key, 0.0) + x
         X = [(h * f, h * m) for f, m in st.ff]; acc["X"] = X if acc["X"] is None else [(a + f, b + m) for (a, b), (f, m) in zip(acc["X"], X)]
@@ -372,17 +372,18 @@ def simulate_rigid(model, shapes, laws, t_end, dt, h_max=2.5e-4, callback=None, 
         for c, P in enumerate(pts):
             if r[3 * c] <= 0 or P.stop: continue
             f, g = perpendicular_pair(P.n); I = r[3 * c] * P.n + r[3 * c + 1] * f + r[3 * c + 2] * g
-            a = acc["F"].setdefault((P.i, P.j), [np.zeros(3), np.zeros(3), np.zeros(3), 0.0, np.zeros(3)]); w = np.linalg.norm(I)
+            a = acc["F"].setdefault((P.i, P.j), [np.zeros(3), np.zeros(3), np.zeros(3), 0.0, np.zeros(3), np.zeros(3), np.zeros(3)]); w = np.linalg.norm(I); a[5] += cross(R[P.i] - P.p, I); a[6] += cross(P.p - R[P.j], I)
             p = P.p - R[P.j if P.j in M.col else P.i]                         # relative to the moving part, so its travel does not smear the mean
             a[0] += I; a[1] += cross(p, I); a[2] += w * p; a[3] += w; a[4] += I - r[3 * c] * P.n
     def close(k, S):
         T = max(acc["T"], 1e-300); a = np.zeros((len(M.bodies), 3)); al = np.zeros_like(a)
-        for b in M.dyn_idx: c = M.col[b]; a[b], al[b] = acc["du"][c:c + 3] / T, acc["du"][c + 3:c + 6] / T
+        for b in M.dyn_idx: c = M.col[b]; a[b] = acc["du"][c:c + 3] / T; I = S.A[b] @ M.bodies[b].inertia @ S.A[b].T; al[b] = np.linalg.solve(I, acc["dL"][b] / T - cross(S.w[b], I @ S.w[b]))
+            # so that the moment equation holds exactly for the reported speed and the mean loads
         mean = {key: [(b, f / T) for b, f in l] for key, l in acc["R"].items()}
         for (c, r0), i, j in zip(M.compiled.all, M.compiled.i, M.compiled.j):
             if acc["B"] is not None: mean[id(c)] = [(int(b), B[r0:r0 + c.rows].sum(axis=0) / T) for b, B in ((i, acc["B"][0]), (j, acc["B"][1]))]
         res.frames.append(Frame(k * dt, S, a, al, acc["L"] / T, off, {n: (S.r[j.j] + S.A[j.j] @ j.s_j, acc["J"][n][0] / T, acc["J"][n][1] / T) for n, j in names.items() if n in acc["J"]}, mean, {n: x / T for n, x in acc["JM"].items()}, [(f / T, m / T) for f, m in acc["X"]] if acc["X"] is not None else None)); st.stops.append({key: x / T for key, x in acc["S"].items()})
-        contacts.append({q: (x[0] / T, S.r[q[1] if q[1] in M.col else q[0]] + x[2] / x[3], (x[1] - cross(x[2] / x[3], x[0])) / T, x[4] / T) for q, x in acc["F"].items() if x[3] > 0})
+        contacts.append({q: (x[0] / T, S.r[q[1] if q[1] in M.col else q[0]] + x[2] / x[3], (x[1] - cross(x[2] / x[3], x[0])) / T, x[4] / T, x[5] / T, x[6] / T) for q, x in acc["F"].items() if x[3] > 0})
     ev = events; stop = False
     if ev is not None: S = M.unpack(M.project(M._repack(ev.begin(S)), 0.0)); stop = ev.stopped is not None
     acc = fresh(); t = 0.0; snap = st.copy(S); off = frozenset(M.off)

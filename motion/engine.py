@@ -10,7 +10,7 @@ import math
 import numpy as np
 
 from .core import Model, Gravity, SpringDamper, TorsionalSpringDamper, RotCoord, AppliedForce, perpendicular_pair, quat_to_mat, quat_from_mat
-from .loads import part_loads
+from .loads import part_loads, unbalanced
 from .rigid import JointLimit, simulate_rigid
 from .groups import expand, merge
 from .friction import JointFriction
@@ -64,6 +64,7 @@ class RunResult:
     notes: list = field(default_factory=list)            # warnings for the user
     motor_power: dict = field(default_factory=dict)   # joint name -> (T,) W, effort x relative rate
 
+    contact_com: dict = field(default_factory=dict)      # averaged runs: 'A | B' -> mean contact moments about the centres of mass of A and of B
     solved: object = None                                # the study as calculated, with rigid groups merged into single parts
     stop_effort: dict = field(default_factory=dict)      # joint name -> {'turn' or 'slide': (T,) torque or force of the stops on part B}
 
@@ -123,7 +124,7 @@ class NativeEngine(Engine):
             if mo is not None and scene.events: mo = self.motors[j.name] = Switched(mo)
             if mo is not None and j.kind not in MOTOR_JOINTS: raise ValueError(f"motor not supported on {j.kind} joints")
             fx = j.bushing or (scene.flex if j.name in soft else None)
-            M.flex = (fx["kt"], fx["ct"], fx["kr"], fx["cr"]) if fx else None
+            M.flex = fx or None
             if j.kind == "revolute": jt = M.add_revolute(j.name, a, b, j.point, j.axis, motor=mo)
             elif j.kind == "prismatic": jt = M.add_prismatic(j.name, a, b, j.point, j.axis, motor=mo)
             elif j.kind == "cylindrical": jt = M.add_cylindrical(j.name, a, b, j.point, j.axis, motor=mo)
@@ -131,6 +132,12 @@ class NativeEngine(Engine):
             elif j.kind == "fixed": jt = M.add_fixed(j.name, a, b, j.point)
             elif j.kind == "universal": jt = M.add_universal(j.name, a, b, j.point, j.axis, j.axis2 or j.axis)
             elif j.kind == "screw": jt = M.add_screw(j.name, a, b, j.point, j.axis, j.lead, motor=mo)
+            elif j.kind == "distance": jt = M.add_distance(j.name, a, b, j.point, j.point2 or j.point)
+            elif j.kind == "path":
+                if fx and j.bushing: raise ValueError(f"joint '{j.name}': a path joint cannot be a bushing")
+                M.flex = None
+                if not j.path or not j.path.get("points"): raise ValueError(f"joint '{j.name}' has no path")
+                jt = M.add_path(j.name, a, b, j.point, j.path["points"], j.path.get("closed", False), j.path.get("follow", False), j.path.get("up"), mo)
             else: jt = M.add_primitive(j.name, j.kind, a, b, j.point, j.axis, j.axis2)
             self.joint_map[j.name] = jt
         M.flex = None
@@ -268,6 +275,11 @@ class NativeEngine(Engine):
                     eff[name] = res.driver_effort(jt); pw[name] = eff[name] * rate; refl[name] = M.reflected_inertia(jt, res.frames)
                     cs = corners(scene.joint(name).motor.function(), t_end)
                     if cs: notes.append(f"motor on '{name}': the speed jumps at t = " + ", ".join(f"{c:.4g}" for c in cs[:6]) + " s. The force there would be infinite; it is missing from the results.")
+        for j in scene.joints:
+            jt = self.joint_map[j.name]
+            if jt.kind == "path" and not jt.coord.path.closed:
+                x = motion[j.name][0] if isinstance(motion[j.name], tuple) else motion[j.name]; s = x + jt.coord.s0; bad = np.nonzero((s < -1e-9) | (s > jt.coord.path.L + 1e-9))[0]
+                if len(bad): notes.append(f"'{j.name}' leaves the end of its path at about t = {res.frames[bad[0]].t:.4g} s; from there the path goes on straight.")
         out = RunResult(np.array([f.t for f in res.frames]), names, r, q, v, w, a, al, jn, F, Mo, Fl, Ml, eff,
                         res.kinetic_energy(), res.potential_energy(self.gravity), res.constraint_residual(),
                         dof, red, res.initial_residual, r[0].copy() if T else None, self.name, [], self.gravity)
@@ -288,9 +300,10 @@ class NativeEngine(Engine):
         for ci, cf in enumerate(self.contacts):
             for pair in cf.pairs: add(pair, *(np.array([sn[ci][pair][k] for sn in snaps]) for k in range(4)))
         if st is not None:
-            out.averaged = True; z = (np.zeros(3),) * 4
+            out.averaged = True; z = (np.zeros(3),) * 6; nt = lambda q: f"{names[q[0]]} | {names[q[1]]}"
             for pair in dict.fromkeys(tuple(q) for pairs, _ in self.rigid for q in pairs):
                 F1, P1, M1, R1 = (np.array([h.get(pair, z)[k] for h in hits]) for k in range(4)); add(pair, -F1, P1, -M1, -R1)
+                T1 = [np.array([h.get(pair, z)[k] for h in hits]) for k in (4, 5)]; old = out.contact_com.get(nt(pair), (0, 0)); out.contact_com[nt(pair)] = (old[0] + T1[0], old[1] + T1[1])
             for l in self.limits: out.stop_effort.setdefault(l.jt.name, {})[l.what] = np.array([s.get((l.jt.name, l.what), 0.0) for s in st.stops])
             for x in st.impacts:
                 x = dict(x); x["a"], x["b"] = names[x.pop("i")], names[x.pop("j")]; out.impacts.append(x)
@@ -299,7 +312,7 @@ class NativeEngine(Engine):
             for key in js + [f"{nb[p[0]]} | {nb[p[1]]}" if len(p) == 2 else p[2] for p in ps]: out.shared.setdefault(key, np.zeros(T, bool))[k] = True
         bad = [jf.jt.name for jf in M.friction if jf.jt.name in rep or jf.jt.name in out.shared]
         if bad: out.notes.append("friction in " + ", ".join(f"'{b}'" for b in bad) + ": rigid parts do not determine how the load is shared between these joints, so this friction is not reliable. Use bushings or remove redundant joints.")
-        out.loads = part_loads(M, res, scene, self.joint_map, out); out.solved = scene
+        out.loads = part_loads(M, res, scene, self.joint_map, out); out.solved = scene; out.notes += unbalanced(out, scene)
         out.notes = getattr(scene, "group_notes", []) + out.notes
         if scene is not full: expand(out, full, scene)
         if res.cancelled: out.warnings.append("Calculation cancelled; results end early.")

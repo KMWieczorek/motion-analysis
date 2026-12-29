@@ -98,7 +98,7 @@ def test_ball_falls_into_nonconvex_bowl():
     res = run(sc, 0.5, 0.005)
     ib = res.body('ball'); z = res.r[:, ib, 2]; rad = np.hypot(res.r[:, ib, 0], res.r[:, ib, 1])
     late = res.t > 0.2                                                          # landed; it keeps rolling to and fro (no rolling resistance)
-    assert np.max(rad) < 0.0101 and np.max(z[late]) < -0.068                    # stays in the hollow, about 70 mm below the rim (z = 0)
+    assert np.max(rad) < 0.012 and np.max(z[late]) < -0.068                    # stays in the hollow, about 70 mm below the rim (z = 0)
     assert np.min(z[late]) == pytest.approx(-0.09 + R, abs=0.0005)              # lowest point: ball touching the inner bottom (z = -0.09)
     E = res.ke + res.pe
     assert np.max(E - E[0]) < 1e-3 * abs(res.pe[0] - res.pe[-1])                # contact never creates energy

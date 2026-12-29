@@ -19,6 +19,7 @@ from .dialogs import JointDialog, CouplingDialog, BushingDialog, SpringDialog, F
 from .engine import NativeEngine, Engine
 from .loads import export_loads
 from .project import Project
+from .step_import import edge_path
 from .quantities import ALL, CATALOG, COMPONENTS, KINEMATIC, components, evaluate, uses_reference
 from .scene import GROUND, ForceDef, MOTOR_JOINTS
 
@@ -45,7 +46,7 @@ class Worker(QtCore.QThread):
     failed = QtCore.Signal(str)
 
     def __init__(self, engine: Engine, scene, t_end, dt):
-        super().__init__(); self.engine, self.scene, self.t_end, self.dt = engine, scene, t_end, dt; self.cancel = False
+        super().__init__(); self.setStackSize(64 << 20); self.engine, self.scene, self.t_end, self.dt = engine, scene, t_end, dt; self.cancel = False
 
     def run(self):
         try:
@@ -204,9 +205,20 @@ class MainWindow(W.QMainWindow):
         for a in (self.a_play, self.a_vec, self.a_coll, self.a_csv, self.a_loads): a.setEnabled(res)
         self.slider.setEnabled(res)
 
+    def _draw_paths(self):
+        """Orange line for the curve of every path joint; it moves with part A."""
+        for n in getattr(self, "paths", {}): self.plotter.remove_actor(f"path_{n}")
+        self.paths = {}
+        for j in self.project.scene.joints:
+            if j.kind != "path" or not j.path: continue
+            P = np.array(j.path["points"], float); P = np.vstack([P, P[:1]]) if j.path.get("closed") else P
+            self.paths[j.name] = self.plotter.add_mesh(pv.lines_from_points(P), color="#ff9500", line_width=5, name=f"path_{j.name}", pickable=False, reset_camera=False)
+            if j.a in self.actors and self.actors[j.a].GetUserMatrix(): self.paths[j.name].SetUserMatrix(self.actors[j.a].GetUserMatrix())
+
     def _refresh_tree(self):
         self.tree.clear()
         if not self.project: return
+        self._draw_paths()
         sc = self.project.scene
         top = W.QTreeWidgetItem(self.tree, [f"Parts ({len(sc.parts)})"])
         for p in sc.parts:
@@ -341,7 +353,12 @@ class MainWindow(W.QMainWindow):
         if self.pick_cb is not None:
             cb, self.pick_cb = self.pick_cb, None
             self.statusBar().clearMessage()
-            if hit: cb(hit[2], hit[0])
+            if hit and self.pick_edge:                              # nearest edge of the clicked part, in the position drawn
+                m = self.actors[hit[0]].GetUserMatrix(); p = np.append(hit[3], 1.0)
+                if m is not None: p = np.linalg.solve(np.array([[m.GetElement(a, b) for b in range(4)] for a in range(4)]), p)
+                try: cb(edge_path(self.project.geom(hit[0]).shape, p[:3]), hit[0])
+                except Exception as ex: cb(None, None); self.statusBar().showMessage(f"No usable edge: {ex}")
+            elif hit: cb(hit[2], hit[0])
             else: cb(None, None)
             self._clear_highlight(); return
         if hit:
@@ -353,11 +370,14 @@ class MainWindow(W.QMainWindow):
         else:
             self._clear_highlight()
 
-    def request_pick(self, cb):
+    pick_edge = False
+
+    def request_pick(self, cb, edge=False):
+        self.pick_edge = edge
         def wrapped(info, part):
             cb(info, part)
         self.pick_cb = wrapped
-        self.statusBar().showMessage("Click a face in the 3D view (cylinder: its axis; plane: its centre and normal)…")
+        self.statusBar().showMessage("Click next to an edge in the 3D view…" if edge else "Click a face in the 3D view (cylinder: its axis; plane: its centre and normal)…")
 
     def _highlight(self, part, fid):
         self._clear_highlight()
@@ -578,6 +598,7 @@ class MainWindow(W.QMainWindow):
         self.progress.setMaximum(1000); self.progress.setValue(int(1000 * t / te)); self.statusBar().showMessage(f"Solving… t = {t:.3f} s")
 
     def _end_worker(self):
+        self.worker.wait()                                     # the thread must have ended before its object goes away
         self.worker = None; self.progress.setVisible(False); self.cancel_btn.setVisible(False); self._update_actions()
 
     def _failed(self, tb):
@@ -603,6 +624,8 @@ class MainWindow(W.QMainWindow):
             i = res.body(p.name); A = quat_to_mat(res.q[k, i]); r0 = res.r[0, i]
             M = np.eye(4); M[:3, :3] = A; M[:3, 3] = res.r[k, i] - A @ r0
             self.actors[p.name].user_matrix = M
+            for j in self.project.scene.joints:
+                if j.name in self.paths and j.a == p.name: self.paths[j.name].user_matrix = M
         self.time_lbl.setText(f"t = {res.t[k]:.3f} s")
         if self.slider.value() != k:
             self.slider.blockSignals(True); self.slider.setValue(k); self.slider.blockSignals(False)

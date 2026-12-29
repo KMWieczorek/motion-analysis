@@ -5,6 +5,7 @@ import numpy as np
 
 from .core import quat_to_mat
 from .engine import RunResult
+from .scene import LINEAR
 
 COMPONENTS = ("X", "Y", "Z", "Magnitude")
 ALL = "(all parts)"
@@ -164,17 +165,17 @@ def evaluate(res: RunResult, project, category: str, name: str, target: str, com
         y = src[target] if target in src else -src[f"{b} | {a}"]
         return t, _comp(y, comp), f"{lab} on {a} from {b} (N)"
     if entry[1] == "motion":
-        lin = project.scene.joint(target).kind == "prismatic"
+        lin = project.scene.joint(target).kind in LINEAR
         return t, res.joint_motion[target] * (1e3 if lin else 180 / np.pi), f"Joint {'travel' if lin else 'angle'} [{target}] ({'mm' if lin else 'deg'})"
     if entry[1] == "coupling":
         c = next(c for c in project.scene.couplings if c.name == target)
         if c.kind in ("gear", "rack"): return t, res.coupling_effort[target], f"Tangential tooth force [{target}] (N)"
-        lin = project.scene.joint(c.joint_b).kind == "prismatic"
+        lin = project.scene.joint(c.joint_b).kind in LINEAR
         return t, res.coupling_effort[target], f"{'Force' if lin else 'Torque'} on driven part [{target}] ({'N' if lin else 'N·m'})"
     if entry[1] == "motor":
         y = res.motor_effort[target]
         if name.startswith("Reflected"):
-            lin = project.scene.joint(target).kind == "prismatic"
+            lin = project.scene.joint(target).kind in LINEAR
             return t, res.reflected[target], f"Reflected load {'mass' if lin else 'inertia'} [{target}] ({'kg' if lin else 'kg·m²'})"
         if name == "Motor power":
             return t, res.motor_power[target], f"Motor power [{target}] (W)"

@@ -15,7 +15,7 @@ def main():
     def pin(d):
         d.name.setText("pin"); choose(d.kind, "revolute"); choose(d.b, "crank"); [type_into(s, v) for s, v in zip(d.axis.s, ("0", "0", "1"))]
         click(d.fric, QPoint(12, 8)); w = d.fric.w; check(d.fric.isChecked() and w["radius"].isVisible() and w["thrust_radius"].isVisible() and not w["width"].isVisible(), "friction switched on by mouse; a hinge asks for radius, length and axial face")
-        choose(d.kind, "prismatic"); check(w["width"].isVisible() and not w["radius"].isVisible(), "a slide asks for guide length and width"); choose(d.kind, "universal"); check(not d.fric.isVisible(), "no friction offered for a universal joint"); choose(d.kind, "revolute")
+        choose(d.kind, "prismatic"); check(w["width"].isVisible() and not w["radius"].isVisible(), "a slide asks for guide length and width"); choose(d.kind, "universal"); check(w["radius"].isVisible() and w["length"].isVisible(), "a universal joint asks for pin radius and length"); choose(d.kind, "parallel"); check(not d.fric.isVisible(), "no friction offered for a parallel joint"); choose(d.kind, "revolute")
         click(d.mbox, QPoint(12, 8)); type_into(d.p_speed, "60"); type_into(d.fric.mu, "0.2"); type_into(w["radius"], "0"); ok(d); check(d.isVisible() and "radius" in d.err.text(), f"radius 0 refused in the dialog: {d.err.text()}")
         type_into(w["radius"], "8"); type_into(w["length"], "30"); type_into(w["thrust_radius"], "10"); pump(50); d.grab().save(os.path.join(G.SHOTS, "f_dialog.png")); ok(d)
     run_dialog(pin, lambda: tool(win, "act_add_joint")); f = sc.joints[0].friction; check(f and np.allclose([f["mu"], f["radius"], f["length"], f["thrust_radius"]], [0.2, 0.008, 0.03, 0.01]), f"stored in SI units {f}")

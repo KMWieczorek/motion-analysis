@@ -37,13 +37,13 @@ Status column (2026-12-29): **Built**, **Partly** (what is missing is named), **
 Assembly mates are used as joints. Mate types the pages mention: concentric, coincident, distance, angle, hinge, path, linear/linear coupler, symmetry, mate primitives.
 | Feature | Scope | Note | Status |
 |---|---|---|---|
-| Concentric (removes 2 trans + 2 rot DOF), coincident, distance, angle mates | R | `c_degrees_freedom_motion`, `t_hinge_mates` | **Partly**: as joints and primitives, travel and angle limits for slide, cylindrical, hinge and screw joints; no angle mate at any angle, no distance that changes |
+| Concentric (removes 2 trans + 2 rot DOF), coincident, distance, angle mates | R | `c_degrees_freedom_motion`, `t_hinge_mates` | **Partly**: as joints and primitives, travel and angle limits for slide, cylindrical, hinge and screw joints; angle and point distance at the drawn value; no distance that changes during the motion |
 | Hinge mate (concentric + coincident, 1 rotational DOF, optional angle limits, reactions reported on the hinge) | R | `t_hinge_mates` | **Built** (hinge with angle limits and bounce, rigid stops) |
 | Linear/linear coupler (linear motion coupled to ground or a reference component) | R | `c_motion_components_linear_couplers` | **Built** (motion ratio) |
-| Path mate and path-mate motor (displacement, velocity or acceleration along a path) | R+ | `Chunk818636126`, `HIDD_DVE_AEMSIM_MOTORS_NEW` | **Not built** |
+| Path mate and path-mate motor (displacement, velocity or acceleration along a path) | R+ | `Chunk818636126`, `HIDD_DVE_AEMSIM_MOTORS_NEW` | **Built** (edge picked in the 3D view or points from a file; part B can follow the direction of the path and keep from rolling) |
 | Mate primitives: point-to-plane (1 trans), point-to-line (2 trans), perpendicular (1 rot), parallel axis (2 rot), line-to-plane (1 trans + 1 rot) | R | `c_about_mate_primitives` | **Built** |
 | Mate location override (joint reaction point) | R | `t_specifying_mate_location` | **Built** (joint point is free) |
-| Joint friction (Coulomb, dynamic only, depends on joint geometry and coefficient from materials) | R | `c_friction_overview_motion` | **Partly**: revolute, cylindrical, prismatic, spherical, planar; not universal; coefficient typed in, no material list |
+| Joint friction (Coulomb, dynamic only, depends on joint geometry and coefficient from materials) | R | `c_friction_overview_motion` | **Partly**: revolute, cylindrical, prismatic, spherical, planar, universal; coefficient typed in, no material list |
 | Unsupported in Motion Analysis: width mates, slot mates, coincident mates of coordinate systems; symmetry only with two geometries | note | `c_Mates_Motion_Analysis_Studies` | - |
 | Cam, gear, screw, rack-pinion and other "mechanical" mates | ? | Not in the pages read for Motion Analysis. Not claimed. | **Built** here (spur gears, rack, screw, cam by lift profile, ratio) |
 
@@ -63,6 +63,9 @@ Own choices (pages `HIDD_DVE_SIM_SPRINGS`, `HIDD_DVE_SIM_DAMPERS`, `HIDD_DVE_SIM
 - Joint limits are rigid stops with a bounce value. A study with limits uses the solver for rigid contact; bushings and elastic contact are refused there. The load of a stop is part of the joint load. For an angle stop, the impact speed
   is taken at the radius of gyration about the axis. A motor that drives a joint past its limit stops the calculation with a message.
 - A free angle is counted from the position drawn.
+- Path mate: the curve is a smooth spline through closely spaced points of the edge. Where a drawn path goes from a line into an arc, its curvature changes at once; the spline spreads that change over about one point spacing (1/200 of the length or less). Neighbouring edges are added until a corner of more than 2 degrees. Past the end of an open path the motion goes on straight and a note says when.
+- Friction in a universal joint: each pin of the cross carries the joint force, half at each end of the pin length, plus the torque between the shafts as a pair of forces. This split is an own choice, the help gives no formula.
+- Angle and distance mates keep the drawn value. A distance mate is between two points.
 
 ## 4. Redundant constraints (`c_Redundant_Mates_SWMotion`, `c_Bushings_sw_motion`, `c_redundant_mate_force_results`)
 - Solver treats parts as infinitely stiff; extra constraints on one DOF are redundant.
@@ -70,7 +73,7 @@ Own choices (pages `HIDD_DVE_SIM_SPRINGS`, `HIDD_DVE_SIM_DAMPERS`, `HIDD_DVE_SIM
 - Remedies named by the help, in order: rigid groups, hinge mates, mate primitives, bushings, "Replace redundant mates with bushings" option (with adjustable stiffness and damping, slower).
 - Bushings: flexible mate = spring-damper with slop. Parameters (`HIDD_DVE_MATEANALYSIS`): stiffness, damping and preload, translational and torsional, the same or different per direction.
 
-Status: automatic handling, the warning, mate primitives and bushings (single joints, all, or all redundant ones) are **built**. Bushings are **partly** built: one stiffness for all directions, no preload. Rigid groups are **not built**.
+Status: automatic handling, the warning, mate primitives and bushings (single joints, all, or all redundant ones) are **built**. Bushings take one value or one per direction, with preload. Rigid groups are **not built**.
 
 ## 5. Motion elements
 | Feature | Scope | Source | Status |
@@ -164,7 +167,7 @@ Built: "Export loads (FEA)" writes all loads of every part over time, format in 
 | Export to ADAMS (.adm plus geometry) | R+ | `t_exportingtoadams_motion` | **Not built** |
 | Load transfer to finite element stress analysis (stress, deformation, factor of safety; export of loads at a time to SOLIDWORKS Simulation) | X | `c_stress_analysis_motion`. Here: could export loads to the existing FEA app; flexible bodies are not rigid body dynamics | Loads export **built** (LOADS_FORMAT.md); stress is the FEA app's task |
 | Animation output (AVI, motion blur, camera, solar, exploded views, rotate model) | X | `c_Animation*`, `HIDD_SAVEANIMATION` | Outside; playback in the window only |
-| Motion along a path via path mate | R+ | see section 3 | **Not built** |
+| Motion along a path via path mate | R+ | see section 3 | **Built** |
 
 ## 10. What the pages do not tell us (do not guess)
 - Exact numerical algorithm for constraint stabilisation, redundancy removal and the contact detection.

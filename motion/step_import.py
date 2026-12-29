@@ -44,6 +44,32 @@ class PartGeom:
         return np.array([(p.x, p.y, p.z) for p in v]) * MM, np.array(t, int)
 
 
+def edge_path(shape, point, step_mm=0.5, corner_deg=2.0):
+    """The edge of an OpenCascade shape nearest to a world point (m), continued over neighbouring edges as long as there is no corner.
+    Returns (points in m, closed)."""
+    P = np.asarray(point, float) / MM; E = []
+    for e in shape.Edges():
+        try: L = e.Length()
+        except Exception: continue
+        if L < 1e-6: continue
+        u = np.linspace(0, 1, int(np.clip(L / step_mm, 24, 400)) + 1); E.append((np.array([q.toTuple() for q in e.positions(u)]), [np.array(e.tangentAt(x).toTuple()) for x in (0.0, 1.0)]))
+    if not E: raise ValueError("this part has no edges")
+    def dist(q): a, d = q[:-1], np.diff(q, axis=0); t = np.clip(np.einsum("ij,ij->i", P - a, d) / np.maximum(np.einsum("ij,ij->i", d, d), 1e-300), 0, 1); return np.linalg.norm(a + t[:, None] * d - P, axis=1).min()
+    k = int(np.argmin([dist(q) for q, _ in E])); used = {k}; pts, (t0, t1) = E[k]; tol = 1e-3; c = np.cos(np.radians(corner_deg))
+    for _ in range(2):                                                   # onwards from the end, then turned round from the start
+        while np.linalg.norm(pts[0] - pts[-1]) > tol:
+            best = None
+            for n, (q, (a, b)) in enumerate(E):
+                if n in used: continue
+                for r, ta, tb in ((q, a, b), (q[::-1], -b, -a)):
+                    if np.linalg.norm(r[0] - pts[-1]) < tol and ta @ t1 > (best[0] if best else c): best = (ta @ t1, n, r, tb)
+            if best is None: break
+            used.add(best[1]); pts = np.vstack([pts, best[2][1:]]); t1 = best[3]
+        pts, t0, t1 = pts[::-1], -t1, -t0
+    closed = bool(np.linalg.norm(pts[0] - pts[-1]) < tol and t0 @ t1 > c)
+    return pts * MM, closed
+
+
 def _face_info(face) -> FaceInfo:
     surf = BRepAdaptor_Surface(face.wrapped)
     c = np.array(face.Center().toTuple()) * MM

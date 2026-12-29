@@ -10,10 +10,11 @@ from .functions import Linear, Harmonic, Data, Smoothstep, Expression, Constant,
 
 GROUND = "ground"
 JOINT_KINDS = ("revolute", "prismatic", "cylindrical", "spherical", "fixed", "universal", "screw", "planar",
-               "inplane", "inline", "parallel", "perpendicular")
-MOTOR_JOINTS = ("revolute", "prismatic", "cylindrical", "screw")          # rotation, except prismatic
+               "inplane", "inline", "parallel", "perpendicular", "angle", "distance", "path")
+MOTOR_JOINTS = ("revolute", "prismatic", "cylindrical", "screw", "path")          # rotation, except LINEAR
+LINEAR = ("prismatic", "path")
 COUPLING_KINDS = ("gear", "rack", "ratio", "cam")
-LIMITS = {"revolute": ("turn",), "screw": ("turn",), "prismatic": ("slide",), "cylindrical": ("turn", "slide")}
+LIMITS = {"revolute": ("turn",), "screw": ("turn",), "prismatic": ("slide",), "cylindrical": ("turn", "slide"), "path": ("slide",)}
 BUSHING = {"kt": 1e7, "ct": 2e4, "kr": 1e4, "cr": 100.0}                   # N/m, N s/m, N m/rad, N m s/rad; own choice, not from a source
 MOTOR_KINDS = ("constant", "oscillating", "distance", "segments", "data", "expression")
 FORCE_PROFILES = ("constant", "step", "harmonic", "segments", "data", "expression")
@@ -79,10 +80,12 @@ class JointDef:
     point: list = field(default_factory=lambda: [0.0, 0.0, 0.0])
     axis: list = field(default_factory=lambda: [0.0, 0.0, 1.0])
     motor: MotorDef | None = None
-    axis2: list | None = None           # universal: shaft B; perpendicular: axis on part B
+    axis2: list | None = None           # universal: shaft B; perpendicular, angle: axis on part B
     lead: float = 0.0                   # screw: advance per turn (m), positive = right-hand thread
-    bushing: dict | None = None         # kt, ct, kr, cr: flexible joint
+    bushing: dict | None = None         # kt, ct, kr, cr, ft, fr: flexible joint, see Model._add_joint
     friction: dict | None = None        # mu and the dimensions in friction.FIELDS (m)
+    point2: list | None = None          # distance: point on part B
+    path: dict | None = None            # points [[x, y, z], ...] on part A (world, start pose), closed, follow, up (direction or None)
     limits: dict | None = None          # turn: [lo, hi] (rad), slide: [lo, hi] (m), from the start pose, None = open; e: bounce. See LIMITS
 
 

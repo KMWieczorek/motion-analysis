@@ -4,6 +4,7 @@ The help names the joint types and says that dimensions matter, but gives no for
 - revolute, cylindrical: the pin is carried at both ends of the bearing length, centred on the joint point. End loads
   |F/2 +- (axis x M)/length|, their sum is the normal load at the pin radius. Revolute adds the axial load at the thrust radius.
 - prismatic: the same with the guide length; a moment about the slide axis is carried by a pair of forces one guide width apart.
+- universal: both pins of the cross carry the force of the joint, half at each end of the pin length, and the torque between the shafts as a pair of forces.
 - spherical: normal load = |F| at the ball radius. planar: normal load = |F along the normal|; turning on the spot acts at 2/3 of the face radius.
 
 Between runs with and without rigid contact the treatment of standstill differs: with rigid contact joints truly stick (rigid.py). Otherwise
@@ -18,7 +19,7 @@ import numpy as np
 from .core import cross, skew
 
 V_STICK = 1e-4          # m/s; the help's static transition velocity for contact friction
-FIELDS = {"revolute": ("radius", "length", "thrust_radius"), "cylindrical": ("radius", "length"), "prismatic": ("length", "width"), "spherical": ("radius",), "planar": ("radius",)}
+FIELDS = {"revolute": ("radius", "length", "thrust_radius"), "cylindrical": ("radius", "length"), "prismatic": ("length", "width"), "spherical": ("radius",), "planar": ("radius",), "universal": ("radius", "length")}
 
 
 def rise(x):
@@ -34,15 +35,17 @@ class JointFriction:
         if self.mu < 0: raise ValueError(f"joint '{joint.name}': the friction coefficient cannot be negative")
         for k, v in self.p.items():
             if v < 0 or (v == 0 and k != "thrust_radius" and joint.kind != "planar"): raise ValueError(f"joint '{joint.name}': friction needs a {k.replace('_', ' ')} above 0")
-        self.groups = 2 if joint.kind == "planar" else 1
 
     def frame(self, S):
         jt = self.jt; A = S.A[jt.i]
+        if jt.kind == "universal":                        # the two pins of the cross and the direction at right angles to both
+            c = next(c for c in jt.constraints if hasattr(c, "b")); a, b = A @ c.a, S.A[jt.j] @ c.b; return S.r[jt.j] + S.A[jt.j] @ jt.s_j, np.array([a, b, cross(a, b)])
         return S.r[jt.j] + S.A[jt.j] @ jt.s_j, np.array([A @ jt.f_i, A @ jt.g_i, A @ jt.axis_i]) if jt.axis_i is not None else np.eye(3)
 
     def slip(self, P, E):
         """Per group: matrix (k x 6) from (velocity of j against i at P, angular velocity of j against i) to surface sliding speeds in m/s."""
         k = self.jt.kind; z = np.zeros(3); h = E[2]
+        if k == "universal": return [np.r_[z, self.p["radius"] * E[n]][None] for n in (0, 1)]
         if k == "revolute": return [np.r_[z, self.p["radius"] * h][None]]
         if k == "cylindrical": return [np.array([np.r_[z, self.p["radius"] * h], np.r_[h, z]])]
         if k == "prismatic": return [np.r_[h, z][None]]
@@ -54,6 +57,8 @@ class JointFriction:
         k, p = self.jt.kind, self.p
         if k == "spherical": return [math.sqrt(F @ F)]
         if k == "planar": return [abs(F[2])] * 2
+        if k == "universal":                              # pin n carries half the load at each end, plus the pair of forces of the torque about axis 3
+            e = M[2] / p["length"]; return [math.hypot(F[2] / 2, F[q] / 2 + s * e) + math.hypot(F[2] / 2, F[q] / 2 - s * e) for q, s in ((1, 1.0), (0, -1.0))]
         cx, cy = -M[1] / p["length"], M[0] / p["length"]; N = math.hypot(F[0] / 2 + cx, F[1] / 2 + cy) + math.hypot(F[0] / 2 - cx, F[1] / 2 - cy)
         if k == "revolute": N += abs(F[2]) * p["thrust_radius"] / p["radius"]
         if k == "prismatic": N += 2 * abs(M[2]) / p["width"]

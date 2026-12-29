@@ -137,7 +137,7 @@ def test_door_on_two_hinges(flex):
     """Two hinges in line are redundant: rigid joints give one hinge no axial load; bushings share it equally."""
     m, d, e = 20.0, 1.6, 0.4
     M = Model(); b = M.add_body("door", m, np.eye(3), r=(e, 0, 0))
-    if flex: M.flex = (1e7, 2e4, 0.01, 0.01)
+    if flex: M.flex = dict(kt=1e7, ct=2e4, kr=0.01, cr=0.01)
     js = [M.add_revolute(n, M.ground, b, (0, 0, z), Z) for n, z in (("top", d / 2), ("bottom", -d / 2))]
     M.add_force(Gravity((0, 0, -g0)))
     res = M.simulate_stiff(0.4, 0.1) if flex else M.simulate(0.2, 0.1)
