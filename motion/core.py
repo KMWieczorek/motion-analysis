@@ -513,7 +513,7 @@ class AppliedForce(Force):
             if L < 1e-9: raise RuntimeError(f"action-reaction force on '{model.bodies[self.b].name}': its two points meet at t = {t:.4g} s, so it has no direction")
             d = d / L
         else: d = self.d if self.frame == "world" else S.A[self.frame] @ self.d
-        val = self.f.value(t) * d
+        val = (self.f.at(t, S) if self.refs else self.f.value(t)) * d
         if self.torque:
             T[self.b] += val
             if self.re: T[rb] -= val
@@ -521,6 +521,7 @@ class AppliedForce(Force):
             F[self.b] += val; T[self.b] += cross(a, val)
             if self.re: F[rb] -= val; T[rb] -= cross(ra, val)
 
+    refs = False               # True: the function also depends on the state (results in an expression)
     def ends(self): return [(self.b, self.s)] + ([self.re] if self.re else [])
 
 

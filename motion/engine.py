@@ -16,7 +16,8 @@ from .groups import expand, merge
 from .friction import JointFriction
 from .events import EventRunner, Switched
 from .functions import corners
-from .scene import force_function, Scene, GROUND, MOTOR_JOINTS
+from .expressions import reader
+from .scene import LINEAR, force_function, Scene, GROUND, MOTOR_JOINTS
 
 
 @dataclass
@@ -174,7 +175,11 @@ class NativeEngine(Engine):
                 M.add_force(TorsionalSpringDamper(x, a.local_point(pt), b.local_point(pt), p.get("k", 0.0), p.get("c", 0.0), p.get("free_angle", 0.0), p.get("k_exp", 1.0), p.get("c_exp", 1.0)))
             elif f.kind == "applied":
                 b = body(p["part"])
-                fn = force_function(p.get("magnitude", 0.0))
+                fn = force_function(p.get("magnitude", 0.0)); ex = getattr(fn, "f", fn) if getattr(getattr(fn, "f", fn), "refs", None) else None
+                if ex and ex is not fn: raise ValueError(f"force '{f.name}': results cannot be combined with the cycle angle")
+                if ex:
+                    try: ex.bind(lambda n: reader(n, M, self.joint_map, body, LINEAR))
+                    except ValueError as er: raise ValueError(f"force '{f.name}': {er}") from None
                 if scene.events: fn = self.applied[f.name] = Switched(fn)
                 fr = p.get("frame", "world"); re = None
                 if fr == "part": fr = body(p["frame_part"]).index
@@ -182,7 +187,7 @@ class NativeEngine(Engine):
                     rb = body(p["reaction"]); re = (rb.index, rb.local_point(np.array(p.get("reaction_point", p["point"]), float)))
                     if rb is b: raise ValueError(f"force '{f.name}': action and reaction are on the same part")
                     if not p.get("torque") and np.linalg.norm(np.array(p.get("reaction_point", p["point"]), float) - np.array(p["point"], float)) < 1e-9: raise ValueError(f"force '{f.name}': the action and reaction points are the same, so the force has no direction")
-                M.add_force(AppliedForce(b.index, p["direction"], fn, b.local_point(p["point"]), fr, p.get("torque", False), re))
+                M.add_force(AppliedForce(b.index, p["direction"], fn, b.local_point(p["point"]), fr, p.get("torque", False), re)).refs = ex is not None
             elif f.kind == "contact":
                 from .contact import ContactForce, CollisionShape
                 names = p.get("parts")
@@ -229,7 +234,7 @@ class NativeEngine(Engine):
         full = scene; M = self.build_model(scene); scene = self.solved
         dof, red = M.dof()
         rep = M.redundancy_report()
-        snaps = []
+        snaps = []; slow = None
         def cb(t, te):
             snaps.append([c.snapshot() for c in self.contacts])
             return progress(t, te) if progress else False
@@ -245,6 +250,7 @@ class NativeEngine(Engine):
                 elif isinstance(f, TorsionalSpringDamper):
                     m = min(float(np.linalg.eigvalsh(M.bodies[b].inertia)[0]) for b in (f.i, f.j) if not M.bodies[b].fixed)
                     h = min([h] + ([0.5 * math.sqrt(m / f.k)] if f.k > 0 else []) + ([0.5 * m / f.c] if f.c > 0 else []))
+            if any(getattr(f, "refs", False) for f in M.forces): slow = f"A force uses results in its expression. This solver takes fixed steps of {h * 1e3:.3g} ms; if such a force is stiff (IMPACT, BISTOP), compare with a run without rigid contact and limits."
             res, hits, st = simulate_rigid(M, self.shapes, self.rigid, t_end, dt, h, progress, self.events, self.limits)
         elif self.contacts:                     # stiff: implicit integrator, steps short enough not to miss a contact
             res = M.simulate_stiff(t_end, dt, callback=cb, events=self.events, step_limit=lambda S, a, al: min(c.max_step(S, a, al) for c in self.contacts))
@@ -312,6 +318,7 @@ class NativeEngine(Engine):
             for key in js + [f"{nb[p[0]]} | {nb[p[1]]}" if len(p) == 2 else p[2] for p in ps]: out.shared.setdefault(key, np.zeros(T, bool))[k] = True
         bad = [jf.jt.name for jf in M.friction if jf.jt.name in rep or jf.jt.name in out.shared]
         if bad: out.notes.append("friction in " + ", ".join(f"'{b}'" for b in bad) + ": rigid parts do not determine how the load is shared between these joints, so this friction is not reliable. Use bushings or remove redundant joints.")
+        if slow: out.notes.append(slow)
         out.loads = part_loads(M, res, scene, self.joint_map, out); out.solved = scene; out.notes += unbalanced(out, scene)
         out.notes = getattr(scene, "group_notes", []) + out.notes
         if scene is not full: expand(out, full, scene)

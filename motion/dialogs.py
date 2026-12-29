@@ -14,8 +14,10 @@ from .engine import exponents
 from .friction import FIELDS, JointFriction
 from .functions import SEGMENTS
 from .interference import Checker
+from . import materials
+from .expressions import FUNCTIONS, UNITS
 from .path import Path
-from .scene import LIMITS, LINEAR, EventDef, GroupDef, JointDef, MotorDef, ForceDef, CouplingDef, GROUND, JOINT_KINDS, MOTOR_JOINTS, COUPLING_KINDS, BUSHING, MOTOR_KINDS, QUANTITIES, FORCE_PROFILES, force_function
+from .scene import LIMITS, LINEAR, load_function, save_function, EventDef, GroupDef, JointDef, MotorDef, ForceDef, CouplingDef, GROUND, JOINT_KINDS, MOTOR_JOINTS, COUPLING_KINDS, BUSHING, MOTOR_KINDS, QUANTITIES, FORCE_PROFILES, force_function
 
 
 def _spin(lo=-1e9, hi=1e9, val=0.0, dec=6, suffix=""):
@@ -109,10 +111,14 @@ class FrictionBox(W.QGroupBox):
 
     def __init__(self, vals=None):
         super().__init__("Friction in this joint"); self.setCheckable(True); self.f = W.QFormLayout(self); v = vals or {}
-        self.mu = _spin(0, 10, v.get("mu", 0.1)); self.mu.setObjectName("fric_mu"); self.f.addRow("Friction coefficient", self.mu)
+        self.mu = _spin(0, 10, v.get("mu", 0.1)); self.mu.setObjectName("fric_mu"); self.mat = MaterialRow("fric", self._material, v.get("materials")); self.f.addRow("Material pair", self.mat); self.f.addRow("Friction coefficient", self.mu)
+        self.mu.valueChanged.connect(lambda _: self.mat.own())
         self.w = {k: _spin(0, 1e6, v.get(k, d) * 1e3, suffix=" mm") for k, d in (("radius", 0.005), ("length", 0.02), ("thrust_radius", v.get("radius", 0.005)), ("width", 0.02))}
         for k, w in self.w.items(): w.setObjectName("fric_" + k); self.f.addRow(k, w)
         n = W.QLabel("The bearing or guide is centred on the joint point. 0.1 and the dimensions are placeholders: enter your own."); n.setWordWrap(True); self.f.addRow(n); self.setChecked(bool(vals))
+
+    def _material(self, r):
+        if r["mu_d"] is not None: n = self.mat.box.currentIndex(); self.mu.setValue(r["mu_d"]); self.mat.box.setCurrentIndex(n)
 
     def show_for(self, kind):
         on = kind in FIELDS; self.setVisible(on)
@@ -122,7 +128,7 @@ class FrictionBox(W.QGroupBox):
             if on and k in FIELDS[kind]: self.f.labelForField(w).setText(self.LABEL[k][kind])
         for w in self.findChildren(W.QWidget): w.setEnabled(self.isChecked())
 
-    def get(self, kind): return {"mu": self.mu.value(), **{k: self.w[k].value() * 1e-3 for k in FIELDS[kind]}} if self.isChecked() and kind in FIELDS else None
+    def get(self, kind): return {"mu": self.mu.value(), **{k: self.w[k].value() * 1e-3 for k in FIELDS[kind]}, **({"materials": self.mat.names()} if self.mat.names() else {})} if self.isChecked() and kind in FIELDS else None
 
 
 class LimitBox(W.QGroupBox):
@@ -213,20 +219,53 @@ class SegmentTable(W.QWidget):
 
 class ProfileRows:
     """Input rows for segments, data points and expressions, shared by motors and forces."""
-    def __init__(self, form, prefix, expr):
-        self.seg = SegmentTable(prefix + "_segments"); self.data = W.QPlainTextEdit("0, 0\n1, 90\n2, 0"); self.data.setMaximumHeight(70)
-        self.method = W.QComboBox(); self.method.addItems(["akima", "cubic", "linear"]); self.expr = W.QLineEdit(expr)
+    def __init__(self, form, prefix, expr, results=()):
+        self.seg = SegmentTable(prefix + "_segments"); self.data = W.QPlainTextEdit("0, 0\n1, 90\n2, 0"); self.data.setMaximumHeight(70); self.data.setObjectName(prefix + "_data")
+        self.method = W.QComboBox(); self.method.addItems(["akima", "cubic", "linear"]); self.expr = W.QLineEdit(expr); self.expr.setObjectName(prefix + "_expr")
         self.against = W.QComboBox(); self.against.setObjectName(prefix + "_against"); self.against.addItems(["Time (s)", "Cycle angle (deg)"]); self.cycle = _spin(1e-6, 1e6, 1.0, suffix=" s")
-        self.rows = [(("segments", "data"), "Against", self.against), (("segments", "data"), "Time of one cycle", self.cycle), (("segments",), "Segments", self.seg),
-                     (("data",), "Interpolation", self.method), (("data",), "x, value", self.data), (("expression",), "f(t)", self.expr)]
-        self.form = form
+        self.fun = W.QComboBox(); self.fun.setObjectName(prefix + "_functions"); self.fun.addItems(["Insert a function…"] + sorted(FUNCTIONS)); self.fun.activated.connect(lambda n: self._insert(self.fun, n, self.fun.itemText(n) + "("))
+        self.res = W.QComboBox(); self.res.setObjectName(prefix + "_results"); self.res.addItems(["Insert a result (mm, mm/s, deg, deg/s)…"] + list(results)); self.res.activated.connect(lambda n: self._insert(self.res, n, "{" + self.res.itemText(n) + "}")); self.has_results = bool(results)
+        self.res.setToolTip(f"Results in {UNITS}."); self.read = W.QPushButton("Load points from a file (x, value)…"); self.read.setObjectName(prefix + "_read"); self.read.clicked.connect(lambda: self.load_points())
+        h = self.files = W.QWidget(); l = W.QHBoxLayout(h); l.setContentsMargins(0, 0, 0, 0); a, b = W.QPushButton("Save function…"), W.QPushButton("Open function…"); a.setObjectName(prefix + "_save"); b.setObjectName(prefix + "_open"); l.addWidget(a); l.addWidget(b)
+        a.clicked.connect(lambda: self.save_function()); b.clicked.connect(lambda: self.open_function())
+        T = ("segments", "data", "expression")
+        self.rows = [(T, "Against", self.against), (T, "Time of one cycle", self.cycle), (("segments",), "Segments", self.seg), (("data",), "Interpolation", self.method), (("data",), "x, value", self.data), (("data",), "", self.read),
+                     (("expression",), "f(t)", self.expr), (("expression",), "", self.fun), (("expression",), "", self.res), (T, "", self.files)]
+        self.form = form; self.owner = None                           # owner: dialog with profile_use, profile_get, profile_set, profile_error
+
+    def _insert(self, box, n, text):
+        if n: self.expr.insert(text)
+        box.setCurrentIndex(0); self.expr.setFocus()
+
+    def load_points(self, name=None):
+        if name is None: name, _ = W.QFileDialog.getOpenFileName(self.form.parentWidget(), "Points of the profile", "", "Text (*.csv *.txt);;All files (*)")
+        if not name: return
+        try: P = read_table(name, 2)
+        except (OSError, ValueError) as ex: self.owner.profile_error(f"File not usable: {ex}"); return
+        self.data.setPlainText("\n".join(f"{x:.12g}, {y:.12g}" for x, y in P))
+
+    def save_function(self, name=None):
+        try: use, kind, p = self.owner.profile_get(); force_function(dict(kind=kind, **p)).value(0.0)
+        except Exception as ex: self.owner.profile_error(f"Function not usable: {ex}"); return
+        if name is None: name, _ = W.QFileDialog.getSaveFileName(self.form.parentWidget(), "Save function", "", "Function (*.motionfn)")
+        if name:
+            try: save_function(name, use, kind, p)
+            except OSError as ex: self.owner.profile_error(f"Not saved: {ex}")
+
+    def open_function(self, name=None):
+        if name is None: name, _ = W.QFileDialog.getOpenFileName(self.form.parentWidget(), "Open function", "", "Function (*.motionfn *.sldfnc);;All files (*)")
+        if not name: return
+        try: self.owner.profile_set(*load_function(name, self.owner.profile_get()[0]))
+        except Exception as ex: self.owner.profile_error(f"File not usable: {ex}")
 
     def show(self, kind):
-        for ks, _, w in self.rows: self.form.setRowVisible(w, kind in ks and (w is not self.cycle or self.against.currentIndex() == 1))
+        cyc = self.against.currentIndex() == 1
+        for ks, _, w in self.rows: self.form.setRowVisible(w, kind in ks and (w is not self.cycle or cyc) and (w is not self.res or (self.has_results and not cyc)))
+        l = self.form.labelForField(self.expr); l.setText("f(CYCLE)" if cyc else "f(t)")
 
     def get(self, kind, a):
-        if kind == "expression": return dict(text=self.expr.text())
-        if kind == "segments": p = self.seg.get(a)
+        if kind == "expression": p = dict(text=self.expr.text())
+        elif kind == "segments": p = self.seg.get(a)
         else:
             rows = [r.replace(";", ",").split(",") for r in self.data.toPlainText().strip().splitlines() if r.strip()]
             p = {"t": [float(r[0]) for r in rows], "y": [float(r[1]) * a for r in rows], "method": self.method.currentText()}
@@ -234,10 +273,82 @@ class ProfileRows:
         return p
 
     def set(self, kind, p, a):
-        if kind == "expression": self.expr.setText(p["text"]); return
-        if p.get("cycle"): self.against.setCurrentIndex(1); self.cycle.setValue(p["cycle"])
-        if kind == "segments": self.seg.set(p, a)
+        self.against.setCurrentIndex(1 if p.get("cycle") else 0)
+        if p.get("cycle"): self.cycle.setValue(p["cycle"])
+        if kind == "expression": self.expr.setText(p["text"])
+        elif kind == "segments": self.seg.set(p, a)
         else: self.data.setPlainText("\n".join(f"{t:.12g}, {y / a:.12g}" for t, y in zip(p["t"], p["y"]))); self.method.setCurrentText(p.get("method", "akima"))
+
+
+class MaterialDialog(W.QDialog):
+    """The user's table of material pairs."""
+    COLS = (("a", "Material 1", 1), ("b", "Material 2", 1), ("mu_s", "Static friction", 1), ("mu_d", "Dynamic friction", 1), ("e", "Bounce (0 to 1)", 1), ("k", "Stiffness, N/mm^exp", 0), ("exp", "Exponent", 1), ("cmax", "Max damping, N·s/mm", 1e3),
+            ("dmax", "Penetration, mm", 1e-3), ("source", "Source", 1))
+
+    def __init__(self, parent):
+        super().__init__(parent); self.setWindowTitle("Material pairs"); self.setObjectName("MaterialDialog"); self.resize(1050, 420); l = W.QVBoxLayout(self)
+        n = W.QLabel("The order of the two materials does not matter. Empty cells leave the setting as it is. Stiffness, exponent, damping and penetration are for elastic contact. Published friction values differ widely; measured values of your own are better."); n.setWordWrap(True); l.addWidget(n)
+        self.t = W.QTableWidget(0, len(self.COLS)); self.t.setObjectName("materials"); self.t.setHorizontalHeaderLabels([c[1] for c in self.COLS]); l.addWidget(self.t)
+        self.err = W.QLabel(); self.err.setWordWrap(True); self.err.setObjectName("material_error"); self.err.setStyleSheet("color:#ff8a80"); l.addWidget(self.err)
+        try: rows = materials.load()
+        except (OSError, ValueError) as ex: rows = []; self.err.setText(f"{ex}. OK replaces it with this table.")
+        for r in rows: self._row(r)
+        self.t.setStyleSheet("QTableWidget::item { padding: 0 6px; }")
+        self.t.resizeColumnsToContents(); h = W.QHBoxLayout(); l.addLayout(h)
+        for text, name, f in (("Add row", "material_add", lambda: (self._row({}), self.t.scrollToBottom(), self.t.setCurrentCell(self.t.rowCount() - 1, 0))), ("Delete row", "material_delete", lambda: self.t.removeRow(self.t.currentRow()))):
+            b = W.QPushButton(text); b.setObjectName(name); b.clicked.connect(f); b.setAutoDefault(False); h.addWidget(b)
+        bb = W.QDialogButtonBox(W.QDialogButtonBox.Ok | W.QDialogButtonBox.Cancel); bb.accepted.connect(self._ok); bb.rejected.connect(self.reject); h.addWidget(bb)
+
+    def _unit(self, key, scale, exp): return 1e3 ** (exp or 1.5) if key == "k" else scale
+
+    def _row(self, r):
+        n = self.t.rowCount(); self.t.insertRow(n)
+        for c, (k, _, s) in enumerate(self.COLS):
+            v = r.get(k); self.t.setItem(n, c, W.QTableWidgetItem("" if v is None else v if isinstance(v, str) else f"{v / self._unit(k, s, r.get('exp')):.6g}"))
+
+    def rows(self):
+        out = []
+        for n in range(self.t.rowCount()):
+            x = {k: (self.t.item(n, c).text() if self.t.item(n, c) else "").strip() for c, (k, _, _) in enumerate(self.COLS)}
+            if not any(x.values()): continue
+            for k, lab, s in self.COLS[2:9]:
+                if x[k]:
+                    try: x[k] = float(x[k].replace(",", "."))
+                    except ValueError: raise ValueError(f"row {n + 1}: '{x[k]}' is not a number ({lab})") from None
+            for k, _, s in self.COLS[2:9]:
+                if x[k] != "": x[k] *= self._unit(k, s, x["exp"] or None) if k != "exp" else 1
+            out.append(x)
+        return out
+
+    def _ok(self):
+        try: materials.save(self.rows())
+        except (OSError, ValueError) as ex: self.err.setText(f"Not saved: {ex}"); return
+        self.accept()
+
+
+class MaterialRow(W.QWidget):
+    """Choice of a material pair and a button for the table. chosen(row) is called with the values of the pair."""
+    def __init__(self, prefix, chosen, names=None):
+        super().__init__(); l = W.QHBoxLayout(self); l.setContentsMargins(0, 0, 0, 0); self.box = W.QComboBox(); self.box.setObjectName(prefix + "_materials"); self.edit = W.QPushButton("Table…"); self.edit.setObjectName(prefix + "_table"); self.edit.setAutoDefault(False)
+        l.addWidget(self.box, 1); l.addWidget(self.edit); self.chosen = chosen; self.fill(names); self.box.activated.connect(self._pick); self.edit.clicked.connect(self._edit)
+
+    def fill(self, names=None):
+        try: self.rows = materials.load()
+        except (OSError, ValueError) as ex: self.rows = []; self.box.setToolTip(str(ex))
+        self.box.clear(); self.box.addItem("own values"); self.box.addItems([f"{r['a']} - {r['b']}" for r in self.rows])
+        if names:
+            for n, r in enumerate(self.rows):
+                if {r["a"], r["b"]} == set(names): self.box.setCurrentIndex(n + 1)
+
+    def _pick(self, n):
+        if n: r = self.rows[n - 1]; self.box.setToolTip(r["source"]); self.chosen(r)
+
+    def names(self): n = self.box.currentIndex(); return [self.rows[n - 1]["a"], self.rows[n - 1]["b"]] if n > 0 else None
+    def own(self): self.box.setCurrentIndex(0)
+
+    def _edit(self):
+        n = self.names()
+        if MaterialDialog(self.window()).exec(): self.fill(n)
 
 
 class JointDialog(W.QDialog):
@@ -275,7 +386,7 @@ class JointDialog(W.QDialog):
         self.p_speed = _spin(val=60.0); self.p_speed.setObjectName("motor_speed")
         self.p_amp = _spin(val=30.0); self.p_freq = _spin(val=1.0); self.p_phase = _spin(); self.p_off = _spin()
         self.p_disp = _spin(val=90.0); self.p_t0 = _spin(val=0.0); self.p_dur = _spin(val=1.0)
-        self.prof = ProfileRows(ml, "motor", "45*pi/180*sin(2*pi*t)"); self.quant = W.QComboBox(); self.quant.setObjectName("motor_quantity"); self.quant.addItems(QUANTITIES)
+        self.prof = ProfileRows(ml, "motor", "45*pi/180*sin(2*pi*t)"); self.prof.owner = self; self.quant = W.QComboBox(); self.quant.setObjectName("motor_quantity"); self.quant.addItems(QUANTITIES)
         self.unit_lbl = W.QLabel()
         ml.addRow(self.unit_lbl)
         self.rows = {
@@ -327,7 +438,7 @@ class JointDialog(W.QDialog):
             lw.setVisible(k in kk); w.setVisible(k in kk)
         self.prof.show(k)
         n = ["", "/s", "/s²"][self.quant.currentIndex()] if k in ("segments", "data", "expression") else ""
-        if k == "expression": u = f"Value in {'rad' if self._rot() else 'm'}{n}, t in seconds"
+        if k == "expression": u = f"Value in {'rad' if self._rot() else 'm'}{n}, t in seconds, angles in rad (30D = 30 deg)"
         elif k in ("segments", "data"): u = f"Values in {'deg' if self._rot() else 'mm'}{n}"
         else: u = "Speed in rpm, angles in degrees" if self._rot() else "Speed in mm/s, lengths in mm"
         self.unit_lbl.setText(u + (". The motion starts at 0." if n else ""))
@@ -393,6 +504,10 @@ class JointDialog(W.QDialog):
             self.p_amp.setValue(p["amplitude"] * a); self.p_freq.setValue(p["freq_hz"]); self.p_phase.setValue(math.degrees(p.get("phase", 0))); self.p_off.setValue(p.get("offset", 0) * a)
         elif m.kind == "distance": self.p_disp.setValue(p["displacement"] * a); self.p_t0.setValue(p["start"]); self.p_dur.setValue(p["duration"])
         else: self.quant.setCurrentText(p.get("quantity", "displacement")); self.prof.set(m.kind, p, 1 / a)
+
+    def profile_error(self, text): self.err.setText(text)
+    def profile_get(self): m = self.result().motor; return ("rotation" if self._rot() else "travel"), m.kind, m.params
+    def profile_set(self, kind, p): self.mkind.setCurrentText(kind); self.quant.setCurrentText(p.get("quantity", "displacement")); self.prof.set(kind, p, math.pi / 180 if self._rot() else 1e-3); self._refresh()
 
     def result(self) -> JointDef:
         rot = self._rot(); a = math.pi / 180 if rot else 1e-3
@@ -574,7 +689,7 @@ class SpringDialog(W.QDialog):
 
 
 class ForceDialog(W.QDialog):
-    def __init__(self, parent, part_names, force: ForceDef | None = None, next_name="Force1"):
+    def __init__(self, parent, part_names, force: ForceDef | None = None, next_name="Force1", results=()):
         super().__init__(parent); self.setWindowTitle("Applied force / torque"); self.setObjectName("ForceDialog")
         f = W.QFormLayout(self)
         self.name = W.QLineEdit(force.name if force else next_name)
@@ -594,7 +709,7 @@ class ForceDialog(W.QDialog):
         lab = dict(initial="Initial value", final="Final value", start="Start time", end="End time", amplitude="Amplitude", freq_hz="Frequency", average="Average", phase="Phase")
         f.addRow("Magnitude", self.mag)
         for n, w in self.v.items(): w.setObjectName("force_" + n); f.addRow(lab[n], w)
-        self.rows = ProfileRows(f, "force", "10*sin(2*pi*t)"); self.form = f
+        self.rows = ProfileRows(f, "force", "10*sin(2*pi*t)", results); self.rows.owner = self; self.form = f
         for ks, l, w in self.rows.rows: f.addRow(l, w)
         self.err = W.QLabel(); self.err.setWordWrap(True); self.err.setObjectName("force_error"); self.err.setStyleSheet("color:#ff8a80"); f.addRow(self.err)
         self.rows.seg.changed.connect(self.err.clear)
@@ -619,6 +734,10 @@ class ForceDialog(W.QDialog):
         self.err.clear(); k = self.prof.currentText(); self.form.setRowVisible(self.mag, k == "constant"); self.rows.show(k)
         for n, w in self.v.items(): self.form.setRowVisible(w, n in dict(step=("initial", "final", "start", "end"), harmonic=("amplitude", "freq_hz", "average", "phase")).get(k, ()))
         self.adjustSize()
+
+    def profile_error(self, text): self.err.setText(text)
+    def profile_get(self): m = self._magnitude(); return "force", m["kind"], {k: v for k, v in m.items() if k != "kind"}
+    def profile_set(self, kind, p): self.prof.setCurrentText(kind); self.rows.set(kind, p, 1.0); self._refresh()
 
     def _magnitude(self):
         k = self.prof.currentText(); g = lambda *ns: {n: self.v[n].value() for n in ns}
@@ -665,11 +784,11 @@ class ContactDialog(W.QDialog):
         self.rest = _spin(0, 1, 0.0, 3); self.rest.setObjectName("contact_e"); self.vimp = _spin(0.01, 1e6, 10.0, 3, " mm/s")
         self.k = _spin(1e-6, 1e12, 3000.0, 3); self.e = _spin(1.0, 5.0, 1.5, 2)
         self.c = _spin(0, 1e9, 0.5, 4, " N·s/mm"); self.dmax = _spin(1e-5, 1e3, 0.01, 5, " mm")
-        self.fric = W.QCheckBox("Friction"); self.fric.setChecked(True); self.fric.setObjectName("contact_friction")
+        self.fric = W.QCheckBox("Friction"); self.fric.setChecked(True); self.fric.setObjectName("contact_friction"); self.mat = MaterialRow("contact", self._material)
         self.mus = _spin(0, 10, 0.3, 3); self.mud = _spin(0, 10, 0.25, 3)
         self.vs = _spin(1e-4, 1e6, 0.1, 4, " mm/s"); self.vd = _spin(2e-4, 1e6, 10.16, 4, " mm/s")
         for w, o in ((self.k, "k"), (self.e, "e"), (self.c, "c"), (self.mus, "mus"), (self.mud, "mud")): w.setObjectName(f"contact_{o}")
-        for lab, w in (("Name", self.name), ("Parts that can touch", sa), ("", self.two), ("Second group", self.sb), ("Contact model", self.model), ("Bounce (restitution, 0 to 1)", self.rest), ("Impact if faster than", self.vimp), ("Stiffness k (N/mm^e)", self.k), ("Exponent e", self.e),
+        for lab, w in (("Name", self.name), ("Parts that can touch", sa), ("", self.two), ("Second group", self.sb), ("Contact model", self.model), ("Material pair", self.mat), ("Bounce (restitution, 0 to 1)", self.rest), ("Impact if faster than", self.vimp), ("Stiffness k (N/mm^e)", self.k), ("Exponent e", self.e),
                        ("Max damping", self.c), ("Penetration at max damping", self.dmax), ("", self.fric), ("Static coefficient", self.mus),
                        ("at slip speed", self.vs), ("Dynamic coefficient", self.mud), ("from slip speed", self.vd)): f.addRow(lab, w)
         for w in (self.mus, self.mud, self.vs, self.vd): self.fric.toggled.connect(w.setEnabled)
@@ -678,19 +797,30 @@ class ContactDialog(W.QDialog):
         self.err.setObjectName("contact_error"); self.err.setStyleSheet("color:#ff8080"); f.addRow(self.err)
         bb = W.QDialogButtonBox(W.QDialogButtonBox.Ok | W.QDialogButtonBox.Cancel); bb.accepted.connect(self._ok); bb.rejected.connect(self.reject); f.addRow(bb)
         self._model()
-        if force:
-            p = force.params
-            self.two.setChecked(bool(p.get("group_a")))
-            for ch, ns in ((self.checks, p.get("parts") or p.get("group_a") or []), (self.checks2, p.get("group_b") or [])):
-                for n in ns:
-                    if n in ch: ch[n].setChecked(True)
-            if p.get("model", "elastic") == "rigid":
-                self.rest.setValue(p["e"]); self.vimp.setValue(p["v_impact"] * 1e3); self.mus.setValue(p["mu_s"]); self.mud.setValue(p["mu_d"])
-                self.fric.setChecked(p["mu_s"] > 0 or p["mu_d"] > 0); return
-            self.model.setCurrentIndex(1); e = p["exp"]
-            self.k.setValue(p["k"] / 1e3 ** e); self.e.setValue(e); self.c.setValue(p["cmax"] * 1e-3); self.dmax.setValue(p["dmax"] * 1e3)
-            self.fric.setChecked(p["mu_s"] > 0 or p["mu_d"] > 0)
-            self.mus.setValue(p["mu_s"]); self.mud.setValue(p["mu_d"]); self.vs.setValue(p["v_s"] * 1e3); self.vd.setValue(p["v_d"] * 1e3)
+        for w in (self.mus, self.mud, self.rest, self.k, self.e, self.c, self.dmax): w.valueChanged.connect(lambda _: self.mat.own())
+        if force: self._load(force); self.mat.fill(force.params.get("materials"))
+
+    def _load(self, force):
+        p = force.params
+        self.two.setChecked(bool(p.get("group_a")))
+        for ch, ns in ((self.checks, p.get("parts") or p.get("group_a") or []), (self.checks2, p.get("group_b") or [])):
+            for n in ns:
+                if n in ch: ch[n].setChecked(True)
+        if p.get("model", "elastic") == "rigid":
+            self.rest.setValue(p["e"]); self.vimp.setValue(p["v_impact"] * 1e3); self.mus.setValue(p["mu_s"]); self.mud.setValue(p["mu_d"])
+            self.fric.setChecked(p["mu_s"] > 0 or p["mu_d"] > 0); return
+        self.model.setCurrentIndex(1); e = p["exp"]
+        self.k.setValue(p["k"] / 1e3 ** e); self.e.setValue(e); self.c.setValue(p["cmax"] * 1e-3); self.dmax.setValue(p["dmax"] * 1e3)
+        self.fric.setChecked(p["mu_s"] > 0 or p["mu_d"] > 0)
+        self.mus.setValue(p["mu_s"]); self.mud.setValue(p["mu_d"]); self.vs.setValue(p["v_s"] * 1e3); self.vd.setValue(p["v_d"] * 1e3)
+
+    def _material(self, r):
+        n = self.mat.box.currentIndex()
+        if r["exp"] is not None: self.e.setValue(r["exp"])
+        for k, w, u in (("mu_s", self.mus, 1), ("mu_d", self.mud, 1), ("e", self.rest, 1), ("cmax", self.c, 1e3), ("dmax", self.dmax, 1e-3), ("k", self.k, 1e3 ** self.e.value())):
+            if r[k] is not None: w.setValue(r[k] / u)
+        if r["mu_s"] is not None: self.fric.setChecked(True)
+        self.mat.box.setCurrentIndex(n)
 
     def _model(self):
         rigid = self.model.currentIndex() == 0; self.err.clear(); self.form.setRowVisible(self.sb, self.two.isChecked())
@@ -712,6 +842,7 @@ class ContactDialog(W.QDialog):
     def result(self) -> ForceDef:
         e = self.e.value(); fr = self.fric.isChecked(); on = lambda ch: [n for n, c in ch.items() if c.isChecked()]
         who = dict(group_a=on(self.checks), group_b=on(self.checks2)) if self.two.isChecked() else dict(parts=on(self.checks))
+        if self.mat.names(): who["materials"] = self.mat.names()
         if self.model.currentIndex() == 0:
             return ForceDef(self.name.text() or "Contact", "contact", dict(model="rigid", **who, e=self.rest.value(),
                             mu_s=self.mus.value() if fr else 0.0, mu_d=self.mud.value() if fr else 0.0, v_impact=self.vimp.value() * 1e-3))

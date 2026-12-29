@@ -21,7 +21,8 @@ from .loads import export_loads
 from .project import Project
 from .step_import import edge_path
 from .quantities import ALL, CATALOG, COMPONENTS, KINEMATIC, components, evaluate, uses_reference
-from .scene import GROUND, ForceDef, MOTOR_JOINTS
+from .expressions import offered
+from .scene import GROUND, LINEAR, ForceDef, MOTOR_JOINTS
 
 DARK = """
 QWidget { background:#2b2d31; color:#e6e6e6; font-size:10pt; }
@@ -448,7 +449,7 @@ class MainWindow(W.QMainWindow):
 
     def add_force(self):
         sc = self.project.scene
-        dlg = ForceDialog(self, self._names(), next_name=self._next("Force", sc.forces))
+        dlg = ForceDialog(self, self._names(), next_name=self._next("Force", sc.forces), results=offered(sc, MOTOR_JOINTS, LINEAR))
         if dlg.exec(): sc.forces.append(dlg.result()); self._refresh_tree()
 
     def add_contact(self):
@@ -524,7 +525,7 @@ class MainWindow(W.QMainWindow):
                 if not self._taken(c.name, d[1]): sc.couplings[k] = c; self._refresh_tree()
         elif d[0] == "force":
             k = next(i for i, f in enumerate(sc.forces) if f.name == d[1]); f = sc.forces[k]
-            dlg = {"spring": lambda: SpringDialog(self, self._names(), f, self.request_pick), "applied": lambda: ForceDialog(self, self._names(), f),
+            dlg = {"spring": lambda: SpringDialog(self, self._names(), f, self.request_pick), "applied": lambda: ForceDialog(self, self._names(), f, results=offered(self.project.scene, MOTOR_JOINTS, LINEAR)),
                    "contact": lambda: ContactDialog(self, self._names(), f), "gravity": lambda: GravityDialog(self, f, self.request_pick), "torsion": lambda: SpringDialog(self, self._names(), f, self.request_pick)}[f.kind]()
             if dlg.exec(): sc.forces[k] = dlg.result(); self._event_names("force", d[1], sc.forces[k].name); self._refresh_tree()
         elif d[0] == "group":

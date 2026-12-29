@@ -5,7 +5,8 @@ import pytest
 import trimesh
 from scipy.integrate import quad
 from motion.engine import NativeEngine
-from motion.functions import SEGMENTS, Cyclic, Data, Expression, Integral, Segments, corners
+from motion.expressions import Expression
+from motion.functions import SEGMENTS, Cyclic, Data, Integral, Segments, corners
 from motion.scene import CouplingDef, ForceDef, JointDef, MotorDef, Scene, force_function
 import test_contact as TC
 

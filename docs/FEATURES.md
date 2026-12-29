@@ -43,7 +43,7 @@ Assembly mates are used as joints. Mate types the pages mention: concentric, coi
 | Path mate and path-mate motor (displacement, velocity or acceleration along a path) | R+ | `Chunk818636126`, `HIDD_DVE_AEMSIM_MOTORS_NEW` | **Built** (edge picked in the 3D view or points from a file; part B can follow the direction of the path and keep from rolling) |
 | Mate primitives: point-to-plane (1 trans), point-to-line (2 trans), perpendicular (1 rot), parallel axis (2 rot), line-to-plane (1 trans + 1 rot) | R | `c_about_mate_primitives` | **Built** |
 | Mate location override (joint reaction point) | R | `t_specifying_mate_location` | **Built** (joint point is free) |
-| Joint friction (Coulomb, dynamic only, depends on joint geometry and coefficient from materials) | R | `c_friction_overview_motion` | **Partly**: revolute, cylindrical, prismatic, spherical, planar, universal; coefficient typed in, no material list |
+| Joint friction (Coulomb, dynamic only, depends on joint geometry and coefficient from materials) | R | `c_friction_overview_motion` | **Partly**: revolute, cylindrical, prismatic, spherical, planar, universal; coefficient typed in or from the material table |
 | Unsupported in Motion Analysis: width mates, slot mates, coincident mates of coordinate systems; symmetry only with two geometries | note | `c_Mates_Motion_Analysis_Studies` | - |
 | Cam, gear, screw, rack-pinion and other "mechanical" mates | ? | Not in the pages read for Motion Analysis. Not claimed. | **Built** here (spur gears, rack, screw, cam by lift profile, ratio) |
 
@@ -73,34 +73,38 @@ Own choices (pages `HIDD_DVE_SIM_SPRINGS`, `HIDD_DVE_SIM_DAMPERS`, `HIDD_DVE_SIM
 - Remedies named by the help, in order: rigid groups, hinge mates, mate primitives, bushings, "Replace redundant mates with bushings" option (with adjustable stiffness and damping, slower).
 - Bushings: flexible mate = spring-damper with slop. Parameters (`HIDD_DVE_MATEANALYSIS`): stiffness, damping and preload, translational and torsional, the same or different per direction.
 
-Status: automatic handling, the warning, mate primitives and bushings (single joints, all, or all redundant ones) are **built**. Bushings take one value or one per direction, with preload. Rigid groups are **not built**.
+Status: automatic handling, the warning, mate primitives and bushings (single joints, all, or all redundant ones) are **built**. Bushings take one value or one per direction, with preload. Rigid groups are **built**.
 
 ## 5. Motion elements
 | Feature | Scope | Source | Status |
 |---|---|---|---|
 | Rotary motor, linear motor | R | `HIDD_DVE_AEMSIM_MOTORS_NEW` | **Built** |
-| Motor profiles: constant speed, distance (displacement, start, duration), oscillating (amplitude, frequency, phase), segments (piecewise in time or cycle angle), data points, expression, function file (.sldfcn) | R | same | **Partly**: all except function files |
+| Motor profiles: constant speed, distance (displacement, start, duration), oscillating (amplitude, frequency, phase), segments (piecewise in time or cycle angle), data points, expression, function file (.sldfcn) | R | same | **Built** (own function files; the format of .sldfnc files is not published, so those cannot be read) |
 | Servo motor: displacement, velocity, acceleration (event-based) | R | same, `c_servo_motors_event_based_motion_anal` | **Partly**: events can change speed, move by a distance or stop; no acceleration servo |
 | Motor relative to a chosen component | R | same | **Built** |
 | Motors are kinematic drivers, not force-limited; motor strength independent of mass | R | same | **Built** |
 | Power consumption of motors | R | results list | **Built** |
 | Force and torque: linear force, torque; action-only or action-reaction; point of application, direction, reference part | R | `HIDD_DVE_SIM_FORCE` | **Built** (action only or action-reaction; direction fixed in space, on the part or on another part) |
-| Force profiles: constant, step (initial, final, start, end time), harmonic (amplitude, frequency, average, phase), segments, data points, expression, function file | R | same | **Partly**: all except function files |
+| Force profiles: constant, step (initial, final, start, end time), harmonic (amplitude, frequency, average, phase), segments, data points, expression, function file | R | same | **Built** (function files as for motors) |
 | Gravity: one per study, direction by face/edge/axis, numeric value, default standard gravity | R | `HIDD_DVE_SIM_GRAVITY` | **Built** (any direction, typed or picked from a face) |
 | Linear spring: constant, exponent, free length, force between two points, optional damper | R | `HIDD_DVE_SIM_SPRINGS` | **Built** |
 | Torsional spring: constant, exponent, free angle, second part optional (ground) | R | same, `t_creating_torsional_springs_dampers` | **Built** (full turns counted) |
 | Linear and torsional damper: constant, exponent | R | `HIDD_DVE_SIM_DAMPERS` | **Partly**: exponents 1 to 4; negative ones are refused because the force at standstill would be infinite |
 | Spring display (coil diameter, coils, wire diameter) | R+ | UI only | **Not built** |
 | Initial velocity (linear and angular) | R | `c_displace_velocity_accel_plots` | **Built** |
-| Function Builder; expressions of time, cycle angle and results; supported functions (ABS, SIN, COS, ATAN2, BISTOP, IMPACT, IF, MAX, MIN, MOD, CHEBY, FORCOS, FORSIN, HAVSIN, ...; list read only up to MOD, remainder unread) | R | `c_Supported_Functions_SWMotion`, `r_expressions_functions_forces_motions` | **Partly**: expressions of time; not of results, no BISTOP, IMPACT, CHEBY and similar names |
+| Function Builder; expressions of time, cycle angle and results; supported functions (ABS, SIN, COS, ATAN2, BISTOP, IMPACT, IF, MAX, MIN, MOD, CHEBY, FORCOS, FORSIN, HAVSIN, ...; list read only up to MOD, remainder unread) | R | `c_Supported_Functions_SWMotion`, `r_expressions_functions_forces_motions` | **Partly**: all functions of the list, time and cycle angle for motors and forces; results (angle, travel, position, speed, distance) in force expressions only. Accelerations and reaction forces cannot be used in an expression |
 | Interpolation of data profiles: Akima spline, cubic spline, linear | R | `c_interpolation_method_comparison` | **Built** |
 | Cycle settings (cycle rate or cycle time) for cycle-angle profiles | R | `HIDD_MOTION_STUDY_PROPERTIES` | **Built** |
 | Element reuse across studies | R+ | `c_motion_element_reuse` | **Not built** |
 
 Built: motor and force profiles constant, oscillating / harmonic, distance, step, segments, data points, expression; motor values as displacement, velocity or
 acceleration; segments and data against time or cycle angle. Segment shapes: `r_segment_type_function_defs` (its "Cycloidal" has the same formula as Quarter-Cosine; a true
-cycloid is added as "Cycloid (true)"). Own choices: motion given by speed or acceleration starts at 0; step uses the cubic shape. Not built: results as the variable,
-function files, custom segment types, event-based servo motors.
+cycloid is added as "Cycloid (true)"). Own choices: motion given by speed or acceleration starts at 0; step uses the cubic shape. Not built: a result as the variable of a motor,
+custom segment types, event-based servo motors.
+
+Expressions follow the page of each function in the help. Where a page contradicts itself: CHEBY uses the standard recurrence (the page prints a product instead of a difference),
+AINT(-6.5) = -6 as the formula says (the example says 0), and SWEEP fades in from x0 to x0 + dx as the text says (the formula fades in from 0 to dx). Results stand in braces, for example `{hinge.angle}`,
+in mm, mm/s, deg and deg/s. With rigid contact or joint limits the solver takes fixed steps, so a very stiff force made with IMPACT or BISTOP needs a comparison run; a note says so.
 
 ## 6. Contact (`c_component_contact`, `HIDD_DVE_SIM_3DCONTACT`, `c_curve_curve_*`, `t_grouping_components_contact`)
 
@@ -109,7 +113,7 @@ Built: rigid contact without penetration (standard) and the elastic law of the h
 |---|---|---|---|
 | 3D solid body contact; pairs from a selection set, or two contact groups (pairs = n1 x n2, within-group ignored) | R+ | Needs mesh or analytic geometry collision | **Built** (all listed parts, or two groups) |
 | "Use Precise Contact" (analytic surfaces) versus polygon approximation; 3D contact resolution, accuracy settings | R+ | `HIDD_MOTION_STUDY_PROPERTIES` | **Not built**: curved faces are triangles within 0.02 mm |
-| Material-pair based elastic and friction properties (order independent, e.g. rubber-steel) | R | needs a material table; the help's table values not read (**?**) | **Not built** |
+| Material-pair based elastic and friction properties (order independent, e.g. rubber-steel) | R | the help does not print the values of its table | **Built**: own table of pairs, can be changed in the window; comes with friction values from named sources, without stiffness or damping values |
 | Impact model: Fn = k g^e + STEP(g, 0, 0, dmax, cmax) dg/dt (stiffness, exponent, max damping, penetration) | R | `HIDD_DVE_SIM_3DCONTACT` | **Built** (elastic contact) |
 | Restitution coefficient input | R | same (how it maps to the impact parameters is not stated, **?**) | **Built** (rigid contact) |
 | Coulomb friction with smooth transition: 4 parameters (static coeff and velocity, dynamic coeff and velocity). Default dry steel on dry steel: dynamic 0.25 at 10.16 mm/s, static 0.30 at 0.1 mm/s | R | `c_friction_overview_motion` | **Built** (elastic contact; rigid contact truly sticks) |

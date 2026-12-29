@@ -34,11 +34,12 @@ SHAPES = {
 
 class Switched(Function):
     """A function that events replace from a given time on; the past stays as it was."""
-    def __init__(self, f): self.p = [(-math.inf, (f.value, f.d1, f.d2))]
+    def __init__(self, f): self.f0 = f; self.p = [(-math.inf, (f.value, f.d1, f.d2))]
     def _f(self, t): return next(f for t0, f in reversed(self.p) if t >= t0)
     def value(self, t): return self._f(t)[0](t)
     def d1(self, t): return self._f(t)[1](t)
     def d2(self, t): return self._f(t)[2](t)
+    def at(self, t, S): return self.f0.at(t, S) if hasattr(self.f0, "at") and t < min([q[0] for q in self.p[1:]], default=math.inf) else self.value(t)
     def set(self, t0, value, d1, d2): self.p.append((t0, (value, d1, d2)))
 
 

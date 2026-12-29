@@ -182,23 +182,6 @@ class Smoothstep(Function):
         return 0.0 if (t < self.t0 or t > self.t0 + self.T) else self.D / self.T**2 * 60 * s * (1 - s) * (1 - 2 * s)
 
 
-class Expression(Function):
-    """Expression of time t, e.g. '0.5*sin(3*t)'; derivatives are symbolic (sympy)."""
-    def __init__(self, text):
-        import sympy as sp
-        t = sp.Symbol("t")
-        expr = sp.sympify(text, locals={"t": t})
-        if expr.free_symbols - {t}:
-            raise ValueError(f"unknown symbols in expression: {sorted(map(str, expr.free_symbols - {t}))}")
-        self.text = text
-        self._f = sp.lambdify(t, expr, "numpy")
-        self._d1 = sp.lambdify(t, sp.diff(expr, t), "numpy")
-        self._d2 = sp.lambdify(t, sp.diff(expr, t, 2), "numpy")
-    def value(self, t): return float(self._f(t))
-    def d1(self, t): return float(self._d1(t))
-    def d2(self, t): return float(self._d2(t))
-
-
 class CamTable(Function):
     """Cam lift over one turn from (angle, lift) points: periodic cubic spline. x is the cam angle in rad, lift is zero at x = 0."""
     def __init__(self, angle_deg, lift):

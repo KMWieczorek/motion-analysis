@@ -6,7 +6,9 @@ from dataclasses import dataclass, field, asdict, replace
 
 import numpy as np
 
-from .functions import Linear, Harmonic, Data, Smoothstep, Expression, Constant, Function, CamTable, CamRise, Segments, Step, Cyclic, Integral
+from .functions import Linear, Harmonic, Data, Smoothstep, Constant, Function, CamTable, CamRise, Segments, Step, Cyclic, Integral
+
+from .expressions import Expression
 
 GROUND = "ground"
 JOINT_KINDS = ("revolute", "prismatic", "cylindrical", "spherical", "fixed", "universal", "screw", "planar",
@@ -26,7 +28,7 @@ def table_function(kind, p) -> Function:
     every cycle seconds."""
     if kind == "segments": f = Segments(p["rows"], p.get("x0", 0.0), p.get("y0", 0.0))
     elif kind == "data": f = Data(p["t"], p["y"], p.get("method", "akima"))
-    else: return Expression(p["text"])
+    else: f = Expression(p["text"], "cycle" if p.get("cycle") else "t")
     return Cyclic(f, p["cycle"]) if p.get("cycle") else f
 
 
@@ -38,6 +40,21 @@ def force_function(x) -> Function:
     if k == "step": return Step(x["initial"], x["final"], x["start"], x["end"])
     if k == "harmonic": return Harmonic(x["amplitude"], x["freq_hz"], x.get("phase", 0.0), x.get("average", 0.0))
     return table_function(k, x)
+
+
+def save_function(name, use, kind, params):
+    """Function file of this program: a motor or force profile for use in other studies. use: 'force', 'rotation' or 'travel'."""
+    json.dump(dict(format="motion-function", version=1, use=use, kind=kind, params=params), open(name, "w", encoding="utf-8"), indent=1)
+
+
+def load_function(name, use):
+    if str(name).lower().endswith(".sldfnc"): raise ValueError("the format of SolidWorks function files is not published. Export the points as .csv and load those as data points")
+    try: d = json.load(open(name, encoding="utf-8"))
+    except (ValueError, UnicodeDecodeError): d = None
+    if not isinstance(d, dict) or d.get("format") != "motion-function": raise ValueError("this is not a function file of this program")
+    if d["version"] != 1: raise ValueError("this function file was written by a newer version of the program")
+    if d["use"] != use: raise ValueError(f"this function was saved for a {d['use']}, not for a {use}")
+    (force_function(dict(kind=d["kind"], **d["params"])) if use == "force" else MotorDef(d["kind"], d["params"]).function()).value(0.0); return d["kind"], d["params"]
 
 
 @dataclass
@@ -65,7 +82,9 @@ class MotorDef:
         if self.kind == "oscillating": return Harmonic(p.get("amplitude", 0.0), p.get("freq_hz", 1.0), p.get("phase", 0.0), p.get("offset", 0.0))
         if self.kind == "distance": return Smoothstep(p.get("displacement", 0.0), p.get("start", 0.0), p.get("duration", 1.0))
         if self.kind in ("segments", "data", "expression"):
-            f = table_function(self.kind, p); n = QUANTITIES.index(p.get("quantity", "displacement"))
+            f = table_function(self.kind, p)
+            if getattr(getattr(f, "f", f), "refs", None): raise ValueError("motor: results can only be used in the expression of a force")
+            n = QUANTITIES.index(p.get("quantity", "displacement"))
             if n == 0 and p.get("cycle") and abs(f.f.value(360.0) - f.f.value(0.0)) > 1e-9: raise ValueError("motor: a displacement over the cycle angle must end at the value it starts with")
             return Integral(f, n) if n else f
         raise ValueError(self.kind)

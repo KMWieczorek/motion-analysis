@@ -186,7 +186,7 @@ class RigidStepper:
         for jt in model.joints:
             own = [(s, slice(at[id(c)][1], at[id(c)][1] + c.rows)) for c in jt.constraints if id(c) in at for s, bs in ((0, C.i), (1, C.j)) if bs[at[id(c)][0]] == jt.j]
             self.parts_of.append((jt, own, [id(c) for c in jt.constraints if id(c) not in at] + [jt.name]))
-        self.damped = any(getattr(f, "c", 0) for f in model.forces)
+        self.damped = any(getattr(f, "c", 0) or getattr(f, "refs", False) for f in model.forces)
 
     # -- linear algebra in generalized velocities (6 per moving body)
     def setup(self, S, t):
