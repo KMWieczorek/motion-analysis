@@ -264,7 +264,7 @@ class RigidStepper:
 
 def simulate_rigid(model, shapes, laws, t_end, dt, h_max=2.5e-4, callback=None, events=None):
     """Returns (Result, contacts, stepper). Frame.a, alpha, lam are means over the output interval centred on the frame.
-    contacts[k][(i, j)] = (force on j, point, moment about that point) for frame k. stepper.shared[k] = (joints, pairs) whose
+    contacts[k][(i, j)] = (force on j, point, moment about that point, friction part of the force) for frame k. stepper.shared[k] = (joints, pairs) whose
     loads are not determined by rigid body mechanics."""
     st = RigidStepper(model, shapes, laws); M = model; res = Result(M, []); y = M.pack(); S = M.unpack(y)
     res.initial_residual = float(np.max(np.abs(M._assemble(S, 0.0, False, False)[0]), initial=0.0))
@@ -279,14 +279,14 @@ def simulate_rigid(model, shapes, laws, t_end, dt, h_max=2.5e-4, callback=None, 
         for c, P in enumerate(pts):
             if r[3 * c] <= 0: continue
             f, g = perpendicular_pair(P.n); I = r[3 * c] * P.n + r[3 * c + 1] * f + r[3 * c + 2] * g
-            a = acc["F"].setdefault((P.i, P.j), [np.zeros(3), np.zeros(3), np.zeros(3), 0.0]); w = np.linalg.norm(I)
+            a = acc["F"].setdefault((P.i, P.j), [np.zeros(3), np.zeros(3), np.zeros(3), 0.0, np.zeros(3)]); w = np.linalg.norm(I)
             p = P.p - R[P.j if P.j in M.col else P.i]                         # relative to the moving part, so its travel does not smear the mean
-            a[0] += I; a[1] += cross(p, I); a[2] += w * p; a[3] += w
+            a[0] += I; a[1] += cross(p, I); a[2] += w * p; a[3] += w; a[4] += I - r[3 * c] * P.n
     def close(k, S):
         T = max(acc["T"], 1e-300); a = np.zeros((len(M.bodies), 3)); al = np.zeros_like(a)
         for b in M.dyn_idx: c = M.col[b]; a[b], al[b] = acc["du"][c:c + 3] / T, acc["du"][c + 3:c + 6] / T
         res.frames.append(Frame(k * dt, S, a, al, acc["L"] / T, off))
-        contacts.append({q: (x[0] / T, S.r[q[1] if q[1] in M.col else q[0]] + x[2] / x[3], (x[1] - cross(x[2] / x[3], x[0])) / T) for q, x in acc["F"].items() if x[3] > 0})
+        contacts.append({q: (x[0] / T, S.r[q[1] if q[1] in M.col else q[0]] + x[2] / x[3], (x[1] - cross(x[2] / x[3], x[0])) / T, x[4] / T) for q, x in acc["F"].items() if x[3] > 0})
     ev = events; stop = False
     if ev is not None: S = M.unpack(M.project(M._repack(ev.begin(S)), 0.0)); stop = ev.stopped is not None
     acc = fresh(); t = 0.0; snap = st.copy(S); off = frozenset(M.off)

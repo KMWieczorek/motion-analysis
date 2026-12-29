@@ -53,9 +53,20 @@ class CollisionShape:
         self.radius = float(np.linalg.norm(m.vertices, axis=1).max())
 
 
+_seen = {}
+
+
 def overlap(a: CollisionShape, ra, Aa, b: CollisionShape, rb, Ab):
     """Overlap regions of a and b: list of (volume, area, area vector pushing a out of b, centroid,
     second moment matrix of the patch about the centroid divided by its area), world axes."""
+    key = (a.id, b.id, ra.tobytes(), Aa.tobytes(), rb.tobytes(), Ab.tobytes())     # same pose again (other speeds): same overlap
+    if key not in _seen:
+        while len(_seen) > 200: _seen.pop(next(iter(_seen)))
+        _seen[key] = _overlap(a, ra, Aa, b, rb, Ab)
+    return _seen[key]
+
+
+def _overlap(a, ra, Aa, b, rb, Ab):
     d = rb + Ab @ b.centre - ra - Aa @ a.centre                 # cheap test: world bounding boxes
     if np.any(np.abs(d) > np.abs(Aa) @ a.half + np.abs(Ab) @ b.half): return []
     R, r = Aa.T @ Ab, Aa.T @ (rb - ra)                          # work in a's frame, so a is never transformed
@@ -95,9 +106,9 @@ class ContactForce(Force):
         return smooth_step(s, self.v_s, self.mu_s, self.v_d, self.mu_d)
 
     def apply(self, S, t, F, T, model):
-        self.last = {}; self.where = {}
+        self.last = {}; self.where = {}; self.tang = {}
         for i, j in self.pairs:
-            tot = np.zeros(3); mom = np.zeros(3); wp = np.zeros(3); wt = 0.0
+            tot = np.zeros(3); fr = np.zeros(3); mom = np.zeros(3); wp = np.zeros(3); wt = 0.0
             for vol, area, av, p, J in overlap(self.shapes[i], S.r[i], S.A[i], self.shapes[j], S.r[j], S.A[j]):
                 L = np.linalg.norm(av)
                 if L < 1e-9 * area: continue                    # balanced all round, no net push
@@ -116,8 +127,8 @@ class ContactForce(Force):
                 m = m - c * (X @ J @ X.T @ wr)                  # damping spread over the patch: stops rocking
                 F[i] += f; T[i] += cross(p - S.r[i], f) + m
                 F[j] -= f; T[j] -= cross(p - S.r[j], f) + m
-                tot += f; mom += cross(p, f) + m; L = np.linalg.norm(f); wp += L * p; wt += L
-            self.last[(i, j)] = tot
+                tot += f; fr += f - Fn * n; mom += cross(p, f) + m; L = np.linalg.norm(f); wp += L * p; wt += L
+            self.last[(i, j)] = tot; self.tang[(i, j)] = fr
             if wt > 0: self.where[(i, j)] = (wp / wt, mom - cross(wp / wt, tot))        # point, moment on i about it
 
     def max_step(self, S, a, al):
@@ -136,4 +147,4 @@ class ContactForce(Force):
 
     def snapshot(self):
         z = np.zeros(3)
-        return {k: (v.copy(), *self.where.get(k, (z, z))) for k, v in self.last.items()}
+        return {k: (v.copy(), *self.where.get(k, (z, z)), self.tang[k].copy()) for k, v in self.last.items()}

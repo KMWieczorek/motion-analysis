@@ -8,7 +8,12 @@ Feature list with sources and scope: `docs/FEATURES.md`. Engine evaluation: `doc
 Workflow: Open STEP -> Add joint / motor (pick a hole or face in the 3D view for point and axis) -> optional spring, force, contact, gravity ->
 Degrees of freedom -> Solve -> slider / Play, Reaction vectors, Plots, Export CSV, Export loads (FEA) (format: `docs/LOADS_FORMAT.md`).
 
-Tests: `pytest tests` (solver against analytic answers) and `python tests/gui_flow.py`, `python tests/gui_contact.py`, `python tests/gui_joints.py`, `python tests/gui_profiles.py`, `python tests/gui_events.py` (real mouse and key events in a visible window; screenshots in `_shots/`).
+Tests: `pytest tests` (solver against analytic answers) and `python tests/gui_flow.py`, `python tests/gui_contact.py`, `python tests/gui_joints.py`, `python tests/gui_profiles.py`, `python tests/gui_events.py`, `python tests/gui_results.py`; `bash tests/run_gui.sh gui_flow gui_events` runs several in turn, waits for other tests and logs exit codes (real mouse and key events in a visible window; screenshots in `_shots/`).
 The solver sits behind `motion.engine.Engine`, so another engine can replace it.
 
 Crashes and errors are written to `motion.log` in this folder.
+
+## Speed
+The joint equations are compiled with Numba (`motion/fast.py`). The first solve after an install or an update takes about 20 s longer, because the code is compiled then and kept.
+Geneva drive, 0.5 s of motion, before and after: joints only 2.2 / 1.0 s, bushings 23.8 / 1.0 s, rigid contact 8.0 / 6.3 s, elastic contact 13.7 / 8.6 s. The rest of the contact time is the
+solid intersection (Manifold). Elastic contact forces in this example change by up to 4 % at single moments when the solver tolerance changes by 2 %; rigid contact does not have this scatter.

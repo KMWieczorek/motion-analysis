@@ -116,6 +116,11 @@ Built: rigid contact without penetration (standard) and the elastic law of the h
 Plot options: X, Y, Z components or magnitude; optional reference part and alternate coordinate system; plot versus time or frame; several results on one plot; vector arrows in the 3D view (reaction force, reaction moment, linear displacement, velocity, acceleration); CSV export; plot properties (axes, chart, curves, fonts, gridlines, layout, moving marker, number scale). Magnitude of a vector is positive only; magnitude of a scalar can be signed.
 Sensors from results (max, min, average, RMS, value at time) with alert conditions (greater, less, between, ...).
 
+Built: all result types in the table except friction force and moment in joints (joints have no friction yet); friction force is there for contacts. Position, velocity and
+acceleration can be seen from another part: that observer turns with the part, and the axes are the part's axes, which equal the world axes at the start. Angles start at zero in the
+start pose. Own choices where the help gives no formula: Rodrigues parameters = axis x tan(angle / 2); projection angle = angle of the part's next axis seen along the chosen axis;
+the third point of a 3-point angle is its corner; radial velocity is along the line from the reference point. Not built: sensors, vector arrows other than reaction force, plots against another result.
+
 ## 9. Other analyses
 
 Built: collision check over time (`motion/interference.py`): chosen parts, step range, first overlap only, volume and mean depth, marked in the 3D view. Looks at the

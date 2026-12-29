@@ -19,7 +19,7 @@ from .dialogs import JointDialog, CouplingDialog, BushingDialog, SpringDialog, F
 from .engine import NativeEngine, Engine
 from .loads import export_loads
 from .project import Project
-from .quantities import CATALOG, COMPONENTS, evaluate
+from .quantities import ALL, CATALOG, COMPONENTS, KINEMATIC, components, evaluate, uses_reference
 from .scene import GROUND, ForceDef, MOTOR_JOINTS
 
 DARK = """
@@ -150,13 +150,20 @@ class MainWindow(W.QMainWindow):
         from .dialogs import Vec3
         self.pt = Vec3(name="plot_pt", suffix=" mm"); self.pt.setEnabled(False)
         self.use_com.toggled.connect(lambda c: self.pt.setEnabled(not c))
-        pickpt = W.QPushButton("Pick point on a face…"); pickpt.setObjectName("plot_pick_point"); pickpt.clicked.connect(self._pick_plot_point)
+        self.ref = W.QComboBox(); self.ref.setObjectName("plot_ref"); self.ref_com = W.QCheckBox("Second point: centre of mass"); self.ref_com.setChecked(True); self.ref_com.setObjectName("plot_ref_com")
+        self.pt2 = Vec3(name="plot_pt2", suffix=" mm"); self.corner = W.QComboBox(); self.corner.setObjectName("plot_corner"); self.pt3 = Vec3(name="plot_pt3", suffix=" mm")
+        self.ref_com.toggled.connect(self._plot_rows); self.ref.currentTextChanged.connect(self._plot_rows)
+        def pickb(n, a): b = W.QPushButton("Pick on a face…"); b.setObjectName(n); b.clicked.connect(lambda: self._pick_plot_point(*a)); return b
+        self.pick2 = pickb("plot_pick2", (self.pt2, self.ref)); self.pick3 = pickb("plot_pick3", (self.pt3, self.corner))
+        pickpt = W.QPushButton("Pick point on a face…"); pickpt.setObjectName("plot_pick_point"); pickpt.clicked.connect(lambda: self._pick_plot_point())
         add = W.QPushButton("Add curve"); add.setObjectName("plot_add"); add.clicked.connect(self.add_curve)
         clr = W.QPushButton("Clear plot"); clr.setObjectName("plot_clear"); clr.clicked.connect(self.clear_curves)
         trace = W.QPushButton("Trace path in 3D"); trace.setObjectName("plot_trace"); trace.clicked.connect(self.trace_path)
         for lab, w in (("Category", self.cat), ("Result", self.item), ("Part / joint / pair", self.target), ("Component", self.comp), ("Reaction frame", self.pframe)):
             ctl.addRow(lab, w)
         ctl.addRow(self.use_com); ctl.addRow("Point (world, t=0)", self.pt); ctl.addRow(pickpt)
+        self.plot_ctl = ctl
+        for lab, w in (("Seen from part", self.ref), ("", self.ref_com), ("Second point", self.pt2), ("", self.pick2), ("Corner on part", self.corner), ("Corner point", self.pt3), ("", self.pick3)): ctl.addRow(lab, w)
         ctl.addRow(add); ctl.addRow(clr); ctl.addRow(trace)
         cw = W.QWidget(); cw.setLayout(ctl)
         self.plot_scroll = W.QScrollArea(); self.plot_scroll.setWidget(cw); self.plot_scroll.setWidgetResizable(True); self.plot_scroll.setMaximumWidth(330); self.plot_scroll.setObjectName("plot_scroll")
@@ -168,7 +175,7 @@ class MainWindow(W.QMainWindow):
         self.progress = W.QProgressBar(); self.progress.setMaximumWidth(220); self.progress.setVisible(False)
         self.cancel_btn = W.QPushButton("Cancel"); self.cancel_btn.setVisible(False); self.cancel_btn.setObjectName("cancel_solve"); self.cancel_btn.clicked.connect(self._cancel)
         self.statusBar().addPermanentWidget(self.progress); self.statusBar().addPermanentWidget(self.cancel_btn)
-        self._fill_items()
+        self._fill_items(); self._plot_rows()
         self.resizeDocks([self.plot_dock], [250], QtCore.Qt.Vertical)
         self.resizeDocks([self.model_dock, self.study_dock, self.analysis_dock], [230, 150, 230], QtCore.Qt.Vertical)
         self.resizeDocks([self.model_dock], [340], QtCore.Qt.Horizontal)
@@ -228,17 +235,28 @@ class MainWindow(W.QMainWindow):
     def _fill_targets(self):
         if not self.item.currentText(): return
         kind = next(e[1] for e in CATALOG[self.cat.currentText()] if e[0] == self.item.currentText())
-        self.target.clear()
+        self.target.clear(); it = self.item.currentText(); old = self.comp.currentText(); cs = list(components(it))
+        if cs != [self.comp.itemText(k) for k in range(self.comp.count())]: self.comp.clear(); self.comp.addItems(cs); self.comp.setCurrentText(old if old in cs else "Magnitude" if "Magnitude" in cs else cs[0])
+        for c in (self.ref, self.corner):
+            if [c.itemText(k) for k in range(1, c.count())] != self._names(): c.clear(); c.addItems([GROUND] + self._names())
+        self._plot_rows()
         if not self.project: return
         sc = self.project.scene
         if kind == "part": self.target.addItems([p.name for p in sc.parts])
+        elif kind == "energy": self.target.addItems([ALL] + [p.name for p in sc.parts if not p.fixed])
         elif kind == "joint": self.target.addItems([j.name for j in sc.joints] + [c.name for c in sc.couplings if c.kind in ("gear", "rack")])
         elif kind == "motion": self.target.addItems([j.name for j in sc.joints if j.kind in MOTOR_JOINTS])
         elif kind == "coupling": self.target.addItems([c.name for c in sc.couplings])
         elif kind == "motor": self.target.addItems([j.name for j in sc.joints if j.motor])
         elif kind == "contact" and self.project.result is not None:
             for k in self.project.result.contact_force: a, b = k.split(" | "); self.target.addItems([k, f"{b} | {a}"])
-        self.target.setEnabled(kind != "none"); self.comp.setEnabled(kind in ("part", "joint", "contact")); self.pframe.setEnabled(kind == "joint")
+        self.target.setEnabled(kind != "none"); self.comp.setEnabled(kind in ("part", "joint", "contact") and it != "Angle from 3 points"); self.pframe.setEnabled(kind == "joint")
+
+    def _plot_rows(self, *_):
+        it = self.item.currentText(); r = uses_reference(it); ang = it == "Angle from 3 points"; pt = it in KINEMATIC[:3] and self.ref.currentText() != GROUND
+        for w, on in ((self.ref, r), (self.ref_com, pt), (self.pt2, ang or (pt and not self.ref_com.isChecked())), (self.pick2, ang or (pt and not self.ref_com.isChecked())), (self.corner, ang), (self.pt3, ang), (self.pick3, ang)):
+            self.plot_ctl.setRowVisible(w, on)
+        self.plot_ctl.labelForField(self.ref).setText("Second point on" if ang else "Seen from part")
 
     # ------------------------------------------------------------------ file
     def open_step(self, checked=False, path=None):
@@ -621,16 +639,21 @@ class MainWindow(W.QMainWindow):
             pt = None
             if tgt and tgt in self._names():
                 pt = self.project.scene.part(tgt).com if self.use_com.isChecked() else (np.array(self.pt.get()) * 1e-3).tolist()
-            t, y, lab = evaluate(res, self.project, cat, item, tgt, self.comp.currentText(), pt, self.pframe.currentText())
+            m = lambda v: (np.array(v.get()) * 1e-3).tolist(); part = lambda c: None if c.currentText() == GROUND else c.currentText(); kw = {}
+            if uses_reference(item): kw["ref"] = part(self.ref)
+            if item == "Angle from 3 points": kw.update(ref_point=m(self.pt2), corner=(part(self.corner), m(self.pt3)))
+            elif kw.get("ref") and item in KINEMATIC: kw["ref_point"] = self.project.scene.part(kw["ref"]).com if self.ref_com.isChecked() else m(self.pt2)
+            t, y, lab = evaluate(res, self.project, cat, item, tgt, self.comp.currentText(), pt, self.pframe.currentText(), **kw)
         except Exception as e:
             self._msg(f"Cannot plot: {e}"); return
         self.curves.append((lab, t, y)); self._replot()
 
-    def _pick_plot_point(self):
+    def _pick_plot_point(self, pt=None, combo=None):
+        pt, combo = pt or self.pt, combo or self.target
         def done(info, part):
             if info is not None:
-                self.use_com.setChecked(False); self.pt.set(np.array(info.point) * 1e3)
-                if part and self.target.findText(part) >= 0: self.target.setCurrentText(part)
+                (self.use_com.setChecked(False) if pt is self.pt else None); pt.set(np.array(info.point) * 1e3)
+                if part and combo.findText(part) >= 0: combo.setCurrentText(part)
         self.request_pick(done)
 
     def clear_curves(self):

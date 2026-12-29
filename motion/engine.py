@@ -51,6 +51,7 @@ class RunResult:
     joint_point: np.ndarray | None = None  # (T,J,3) where each joint reaction acts
     contact_point: dict = field(default_factory=dict)    # 'A | B' -> (T,3) where that force acts (load centre)
     contact_moment: dict = field(default_factory=dict)   # 'A | B' -> (T,3) moment on A about that point
+    friction_force: dict = field(default_factory=dict)   # 'A | B' -> (T,3) friction part of the contact force on A
     impacts: list = field(default_factory=list)          # rigid contact: dict(t, a, b, point, normal, impulse (on b, N s), moment, speed, joints)
     shared: dict = field(default_factory=dict)           # joint name or 'A | B' -> (T,) True where rigid bodies do not determine the load
     averaged: bool = False                               # forces and accelerations are means over one output interval
@@ -208,7 +209,7 @@ class NativeEngine(Engine):
         elif self.contacts:                     # stiff: implicit integrator, steps short enough not to miss a contact
             res = M.simulate_stiff(t_end, dt, callback=cb, events=self.events, step_limit=lambda S, a, al: min(c.max_step(S, a, al) for c in self.contacts))
         elif flex:
-            res = M.simulate_stiff(t_end, dt, rtol=1e-6, atol=1e-9, jac_step=1e-7, callback=cb, events=self.events)
+            res = M.simulate_stiff(t_end, dt, rtol=1e-6, atol=1e-9, atol_v=1e-7, jac_step=1e-7, callback=cb, events=self.events)
         else:
             res = M.simulate(t_end, dt, callback=cb, events=self.events)
         T, N = len(res.frames), len(M.bodies)
@@ -239,19 +240,20 @@ class NativeEngine(Engine):
         out.coupling_effort = {c.name: res.coupling_effort(self.joint_map[c.name]) for c in scene.couplings}
         if self.events is not None: out.events = self.events.log; notes += list(dict.fromkeys(self.events.notes))
         out.motor_power = pw; out.reflected, out.notes = refl, notes; out.redundancy = rep
-        def add(pair, F, P, Mo):
+        def add(pair, F, P, Mo, Fr):
             key = f"{names[pair[0]]} | {names[pair[1]]}"
+            out.friction_force[key] = out.friction_force.get(key, 0) + Fr
             if key in out.contact_force:                                   # same pair in two contacts: one resultant
                 F0, P0, M0 = out.contact_force[key], out.contact_point[key], out.contact_moment[key]
                 w0, w = np.linalg.norm(F0, axis=1), np.linalg.norm(F, axis=1); Q = (w0[:, None] * P0 + w[:, None] * P) / np.maximum(w0 + w, 1e-300)[:, None]
                 Mo = M0 + Mo + np.cross(P0 - Q, F0) + np.cross(P - Q, F); F, P = F0 + F, Q
             out.contact_force[key], out.contact_point[key], out.contact_moment[key] = F, P, Mo
         for ci, cf in enumerate(self.contacts):
-            for pair in cf.pairs: add(pair, *(np.array([sn[ci][pair][k] for sn in snaps]) for k in range(3)))
+            for pair in cf.pairs: add(pair, *(np.array([sn[ci][pair][k] for sn in snaps]) for k in range(4)))
         if st is not None:
-            out.averaged = True; z = (np.zeros(3),) * 3
+            out.averaged = True; z = (np.zeros(3),) * 4
             for pair in dict.fromkeys(tuple(q) for pairs, _ in self.rigid for q in pairs):
-                F1, P1, M1 = (np.array([h.get(pair, z)[k] for h in hits]) for k in range(3)); add(pair, -F1, P1, -M1)
+                F1, P1, M1, R1 = (np.array([h.get(pair, z)[k] for h in hits]) for k in range(4)); add(pair, -F1, P1, -M1, -R1)
             for x in st.impacts:
                 x = dict(x); x["a"], x["b"] = names[x.pop("i")], names[x.pop("j")]; out.impacts.append(x)
         nb = [names[b.index] for b in M.bodies]; sh = st.shared if st is not None else [M.shared_load(res.frames[0].S)] * T

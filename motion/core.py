@@ -19,6 +19,7 @@ import math
 import numpy as np
 from scipy.integrate import solve_ivp, BDF
 
+from . import fast
 from .functions import Function, as_function, Constant, Linear
 
 
@@ -417,6 +418,26 @@ class SpringDamper(Force):
         F[self.i] -= f; T[self.i] -= cross(a, f)
 
 
+class Compiled:
+    """The joint equations of a list of constraints, evaluated by the compiled code in fast.py. Other kinds of constraint are left in `rest`."""
+    KINDS = {Spherical: (0, ("si", "sj")), Dot1: (1, ("a", "b")), Dot2: (2, ("a", "si", "sj")), RevoluteDriver: (3, ("f", "g", "fj"))}
+
+    def __init__(self, cs, rows):
+        self.all = [(c, r) for c, r in zip(cs, rows) if type(c) in self.KINDS]; self.rest = [(c, r) for c, r in zip(cs, rows) if type(c) not in self.KINDS]
+        n = len(self.all); I = np.int64; self.m = max([r + c.rows for c, r in self.all], default=0); K = [self.KINDS[type(c)] for c, _ in self.all]
+        self.kind = np.array([k for k, _ in K], I); self.i = np.array([c.i for c, _ in self.all], I); self.j = np.array([c.j for c, _ in self.all], I)
+        self.row = np.array([r for _, r in self.all], I); self.X = np.zeros((n, 3, 3)); self.f = np.zeros((n, 3)); self.fun = []
+        for a, (c, _) in enumerate(self.all):
+            for b, name in enumerate(K[a][1]): self.X[a, b] = getattr(c, name)
+            if K[a][0] == 1: self.f[a, 0] = c.c
+            elif K[a][0] == 2 and type(c.f) is Constant: self.f[a, 0] = c.f.c
+            elif K[a][0] >= 2: self.fun.append((a, c.f if K[a][0] == 2 else c.p))
+
+    def eval(self, S, t):
+        for a, f in self.fun: self.f[a] = f.value(t), f.d1(t), f.d2(t)
+        return fast.joints(self.kind, self.i, self.j, self.row, self.X, self.f, S.r, S.A, S.v, S.w, self.m)
+
+
 class FlexibleJoint(Force):
     """Bushing: the conditions of a joint act as spring-dampers instead of rigid constraints. Force on the bodies
     = -G^T (k (phi - phi0) + c dphi/dt), so each locked direction gets its own stiffness and free directions stay free."""
@@ -426,6 +447,8 @@ class FlexibleJoint(Force):
         self.k = [kr if isinstance(c, Dot1) else kt for c in constraints]
         self.c = [cr if isinstance(c, Dot1) else ct for c in constraints]
         self.phi0 = [np.zeros(c.rows) for c in constraints]       # as assembled: no preload
+        self.fc = Compiled(constraints, np.cumsum([0] + [c.rows for c in constraints])[:-1])
+        self.kk, self.cc = (np.concatenate([np.full(c.rows, float(x)) for c, x in zip(constraints, X)]) for X in (self.k, self.c))
 
     def lam(self, S, t):
         out = []
@@ -435,6 +458,9 @@ class FlexibleJoint(Force):
         return out
 
     def apply(self, S, t, F, T, model):
+        if not self.fc.rest:
+            x = self.fc; phi, Bi, Bj, _, _ = x.eval(S, t)
+            return fast.bushing(x.kind, x.i, x.j, x.row, Bi, Bj, phi, np.concatenate(self.phi0), self.kk, self.cc, S.v, S.w, F, T)
         for c, l in zip(self.cs, self.lam(S, t)):
             for i, b in c.blocks(S, t):
                 f = -b.T @ l; F[i] += f[:3]; T[i] += f[3:]
@@ -674,7 +700,9 @@ class Model:
         self.row0, m = [], 0
         for c in self.constraints:
             self.row0.append(m); m += c.rows
-        self.m = m
+        self.m = m; self.compiled = Compiled(self.constraints, self.row0)
+        self.colv = np.array([self.col.get(b.index, -1) for b in self.bodies], np.int64); self.idx = np.array(self.dyn_idx, np.int64)
+        self.massv = np.array([float(b.mass) for b in self.bodies]); self.inert = np.array([np.asarray(b.inertia, float) for b in self.bodies])
 
     # -- state packing
     def pack(self):
@@ -706,7 +734,16 @@ class Model:
         G = np.zeros((self.m, self.nd)); phi = np.zeros(self.m)
         acc = np.zeros(self.m) if need_acc else None
         vel = np.zeros(self.m) if need_vel else None
-        for c, r0 in zip(self.constraints, self.row0):
+        x = self.compiled
+        if x.all:
+            p, Bi, Bj, ve, ac = x.eval(S, t); fast.scatter(x.kind, x.i, x.j, x.row, self.colv, Bi, Bj, G); n = len(p); phi[:n] = p
+            if need_acc: acc[:n] = ac
+            if need_vel: vel[:n] = ve
+            for c, r0 in x.all if self.off else ():
+                if id(c) in self.off:
+                    for z in (phi, G, vel, acc):
+                        if z is not None: z[r0:r0 + c.rows] = 0
+        for c, r0 in x.rest:
             if id(c) in self.off: continue         # zero row: no condition, no reaction
             sl = slice(r0, r0 + c.rows)
             phi[sl] = c.phi(S, t)
@@ -722,20 +759,7 @@ class Model:
         """Greedy in constraint order: a row is kept if it is independent of the rows kept before it.
         Dropped rows get zero multipliers (reaction zero); which row of a dependent set is dropped is therefore
         the later one in the order the joints were added."""
-        m = G.shape[0]
-        if m == 0:
-            return np.array([], int)
-        keep, Q = [], np.zeros((0, G.shape[1]))
-        for i in range(m):
-            g = G[i]; n = np.linalg.norm(g)
-            if n < 1e-14:
-                continue
-            r = g - Q.T @ (Q @ g)
-            r = r - Q.T @ (Q @ r)                      # re-orthogonalise
-            rn = np.linalg.norm(r)
-            if rn > tol * n:
-                keep.append(i); Q = np.vstack([Q, r / rn])
-        return np.array(keep, int)
+        return fast.independent_rows(np.ascontiguousarray(G), tol)
 
     def row_of(self, c): return next(r for r, x in zip(self.row0, self.constraints) if x is c)
 
@@ -805,20 +829,7 @@ class Model:
             for bi in self.dyn_idx:
                 c = self.col[bi]; u[c:c + 3] = S.v[bi]; u[c + 3:c + 6] = S.w[bi]
             acc = acc - 2 * stab * (G @ u - vel) - stab ** 2 * phi
-        Mmat = np.zeros((nd, nd)); rhs = np.zeros(nd)
-        for bi in self.dyn_idx:
-            b = self.bodies[bi]; c = self.col[bi]
-            Iw = S.A[bi] @ b.inertia @ S.A[bi].T
-            Mmat[c:c + 3, c:c + 3] = b.mass * np.eye(3)
-            Mmat[c + 3:c + 6, c + 3:c + 6] = Iw
-            rhs[c:c + 3] = F[bi]
-            rhs[c + 3:c + 6] = T[bi] - cross(S.w[bi], Iw @ S.w[bi])
-        keep = self._independent_rows(G)
-        k = len(keep)
-        K = np.zeros((nd + k, nd + k)); K[:nd, :nd] = Mmat
-        if k:
-            K[:nd, nd:] = G[keep].T; K[nd:, :nd] = G[keep]
-        sol = np.linalg.solve(K, np.concatenate([rhs, acc[keep]]))
+        sol, keep = fast.solve(self.massv, self.inert, self.idx, S.A, S.w, F, T, G, acc, 1e-7)
         lam = np.zeros(self.m); lam[keep] = sol[nd:]
         if not again and any([c.orient(lam[r0:r0 + 1]) for c, r0 in zip(self.constraints, self.row0) if isinstance(c, GearMesh)]):
             return self.dynamics(S, t, stab, True)                    # load on the other tooth flank
@@ -925,8 +936,9 @@ class Model:
             if ev is not None and ev.stopped is not None: break
         return res
 
-    def simulate_stiff(self, t_end, dt=0.01, rtol=1e-5, atol=1e-7, step_limit=None, drift_tol=1e-6, stab=50.0, jac_step=None, callback=None, events=None):
-        """For contact and friction: one continuous implicit (BDF) run instead of a restart at every output frame.
+    def simulate_stiff(self, t_end, dt=0.01, rtol=1e-5, atol=1e-7, step_limit=None, drift_tol=1e-6, stab=50.0, jac_step=None, callback=None, events=None, atol_v=None):
+        """atol_v: absolute tolerance of the speeds (m/s, rad/s), default atol. Near round-off (1e-9) the solver restarts over and over.
+        For contact and friction: one continuous implicit (BDF) run instead of a restart at every output frame.
         Baumgarte terms (rate stab, 1/s) hold the constraints during the run, with a restart if the drift exceeds drift_tol.
         Output frames are projected exactly onto the constraints and their reactions are computed without those terms. step_limit(S, a, alpha) -> longest step."""
         self._layout()
@@ -951,6 +963,7 @@ class Model:
                     z = yy.copy(); z[c] += jac_step; J[:, c] = (f(tt, z) - f0) / (z[c] - yy[c])
                 return J
             return BDF(f, t, y, ts[-1], rtol=rtol, atol=atol, first_step=min(h, ts[-1] - t) if h else None, jac=jac if jac_step else None)
+        if atol_v is not None: n = len(self.dyn_idx); atol = np.full(len(y), atol); atol[7 * n:13 * n] = atol_v
         k = 1; s = start(0.0, y, min(dt, 1e-4))
         while s.status == "running":
             if step_limit is not None: s.max_step = max(step_limit(self.unpack(s.y), *self._last_acc), 1e-9)

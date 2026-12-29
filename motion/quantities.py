@@ -3,9 +3,27 @@ from __future__ import annotations
 
 import numpy as np
 
+from .core import quat_to_mat
 from .engine import RunResult
 
 COMPONENTS = ("X", "Y", "Z", "Magnitude")
+ALL = "(all parts)"
+# results whose components are not X, Y, Z, Magnitude
+SPECIAL = {
+    "Linear velocity": COMPONENTS + ("Radial",),
+    "Linear acceleration": COMPONENTS + ("Tangential", "Normal"),
+    "Euler angles": ("Psi (1st, about Z)", "Theta (2nd, about X)", "Phi (3rd, about Z)"),
+    "Yaw / pitch / roll": ("Yaw (1st, about Z)", "Pitch (2nd, about -Y)", "Roll (3rd, about X)"),
+    "Bryant angles": ("Angle 1 (about X)", "Angle 2 (about Y)", "Angle 3 (about Z)"),
+    "Rodrigues parameters": ("Parameter 1", "Parameter 2", "Parameter 3"),
+    "Projection angles": ("About X axis", "About Y axis", "About Z axis"),
+}
+KINEMATIC = ("Position of point", "Linear velocity", "Linear acceleration", "Angular velocity", "Angular acceleration")
+ENERGY = ("Translational kinetic energy", "Angular kinetic energy", "Total kinetic energy", "Potential energy change")
+
+
+def components(name): return SPECIAL.get(name, COMPONENTS)
+def uses_reference(name): return name in KINEMATIC or name in list(SPECIAL)[2:] or name == "Angle from 3 points"
 
 # category -> list of (name, target kind, unit label, scale from SI)
 CATALOG = {
@@ -15,6 +33,7 @@ CATALOG = {
         ("Linear acceleration", "part", "mm/s²", 1e3),
         ("Angular velocity", "part", "rad/s", 1.0),
         ("Angular acceleration", "part", "rad/s²", 1.0),
+        ("Angle from 3 points", "part", "deg", 1.0),
         ("Joint angle / travel", "motion", "deg or mm", 1.0),
     ],
     "Forces": [
@@ -22,19 +41,64 @@ CATALOG = {
         ("Reaction moment", "joint", "N·m", 1.0),
         ("Motor force / torque", "motor", "N or N·m", 1.0),
         ("Contact force", "contact", "N", 1.0),
+        ("Contact friction force", "contact", "N", 1.0),
         ("Gear, rack or coupling load", "coupling", "N or N·m", 1.0),
     ],
     "Momentum / Energy / Power": [
         ("Translational momentum", "part", "kg·m/s", 1.0),
         ("Angular momentum (about COM)", "part", "kg·m²/s", 1.0),
-        ("Total kinetic energy", "none", "J", 1.0),
-        ("Potential energy change", "none", "J", 1.0),
+        ("Total kinetic energy", "energy", "J", 1.0),
+        ("Translational kinetic energy", "energy", "J", 1.0),
+        ("Angular kinetic energy", "energy", "J", 1.0),
+        ("Potential energy change", "energy", "J", 1.0),
         ("Motor power", "motor", "W", 1.0),
+    ],
+    "Orientation": [
+        ("Euler angles", "part", "deg", 1.0),
+        ("Yaw / pitch / roll", "part", "deg", 1.0),
+        ("Bryant angles", "part", "deg", 1.0),
+        ("Rodrigues parameters", "part", "-", 1.0),
+        ("Projection angles", "part", "deg", 1.0),
     ],
     "Motor sizing": [
         ("Reflected load inertia / mass", "motor", "kg·m² or kg", 1.0),
     ],
 }
+
+
+def _mats(res, i): return np.array([quat_to_mat(q) for q in res.q[:, i]])
+
+
+def relative_motion(res, part, p_world, ref=None, q_world=None):
+    """Motion of a point of 'part' as seen by an observer fixed to part 'ref', in the axes of that part (they equal the world
+    axes at the start). Position from the point of 'ref' that sits at q_world at the start. Returns pos, vel, acc, w, alpha, A."""
+    i = res.body(part); p, v, a = res.point_kinematics(part, p_world); w, al, A = res.w[:, i], res.alpha[:, i], _mats(res, i)
+    if ref is None: return p, v, a, w, al, A
+    j = res.body(ref); q, vq, aq = res.point_kinematics(ref, res.r[0, j] if q_world is None else q_world); W, L, B = res.w[:, j], res.alpha[:, j], _mats(res, j)
+    X = np.cross; to = lambda x: np.einsum("tji,tj->ti", B, x)
+    d = p - q; vr = v - vq - X(W, d); ar = a - aq - X(L, d) - X(W, X(W, d)) - 2 * X(W, vr)
+    return to(d), to(vr), to(ar), to(w - W), to(al - L - X(W, w)), np.einsum("tji,tjk->tik", B, A)
+
+
+def orientation(name, A):
+    """Three curves from rotation matrices (T,3,3) part to reference, all zero at the start pose. Euler, yaw/pitch/roll and Bryant sequences from
+    the SolidWorks help. For the other two the help gives no formula: Rodrigues = axis * tan(angle / 2); projection angle about an
+    axis = angle of the next axis of the part (X-Y, Y-Z, Z-X), seen along that axis. Both are own choices."""
+    at = np.arctan2; clip = lambda x: np.clip(x, -1.0, 1.0)
+    if name == "Rodrigues parameters":
+        s = 1 + np.trace(A, axis1=1, axis2=2); g = np.stack([A[:, 2, 1] - A[:, 1, 2], A[:, 0, 2] - A[:, 2, 0], A[:, 1, 0] - A[:, 0, 1]], 1)
+        return np.where(s[:, None] > 1e-9, g / np.maximum(s, 1e-300)[:, None], np.nan)                     # infinite at a half turn
+    if name == "Projection angles": y = at(A[:, 2, 1], A[:, 1, 1]), at(A[:, 0, 2], A[:, 2, 2]), at(A[:, 1, 0], A[:, 0, 0])
+    elif name == "Euler angles":                                                                           # A = Rz(psi) Rx(theta) Rz(phi)
+        s = np.hypot(A[:, 0, 2], A[:, 1, 2]); flat = s < 1e-7                                              # only psi +- phi is defined there: phi = 0
+        y = np.where(flat, at(A[:, 1, 0], A[:, 0, 0]), at(A[:, 0, 2], -A[:, 1, 2])), at(s, A[:, 2, 2]), np.where(flat, 0.0, at(A[:, 2, 0], A[:, 2, 1]))
+    elif name == "Yaw / pitch / roll":                                                                     # A = Rz(yaw) Ry(-pitch) Rx(roll)
+        flat = np.hypot(A[:, 0, 0], A[:, 1, 0]) < 1e-7
+        y = np.where(flat, at(-A[:, 0, 1], A[:, 1, 1]), at(A[:, 1, 0], A[:, 0, 0])), np.arcsin(clip(A[:, 2, 0])), np.where(flat, 0.0, at(A[:, 2, 1], A[:, 2, 2]))
+    else:                                                                                                  # A = Rx(1) Ry(2) Rz(3)
+        flat = np.hypot(A[:, 0, 0], A[:, 0, 1]) < 1e-7
+        y = np.where(flat, at(A[:, 2, 1], A[:, 1, 1]), at(-A[:, 1, 2], A[:, 2, 2])), np.arcsin(clip(A[:, 0, 2])), np.where(flat, 0.0, at(-A[:, 0, 1], A[:, 0, 0]))
+    return np.degrees(np.stack(y, 1))
 
 
 def _comp(arr, comp):
@@ -45,8 +109,9 @@ def _comp(arr, comp):
 
 
 def evaluate(res: RunResult, project, category: str, name: str, target: str, comp: str = "Magnitude",
-             point_world=None, frame: str = "world"):
-    """Returns (t, y, label). project supplies masses and inertias (project.scene.part)."""
+             point_world=None, frame: str = "world", ref=None, ref_point=None, corner=None):
+    """Returns (t, y, label). project supplies masses and inertias (project.scene.part). ref: part the motion is seen from, ref_point: its
+    point (world, start pose). corner = (part or None for ground, point): corner of the angle from 3 points."""
     entry = next(e for e in CATALOG[category] if e[0] == name)
     scale, unit = entry[3], entry[2]
     t = res.t
@@ -55,18 +120,30 @@ def evaluate(res: RunResult, project, category: str, name: str, target: str, com
         i = res.body(target)
         p = project.scene.part(target) if target in [x.name for x in project.scene.parts] else None
         pw = res.r[0, i] if point_world is None else np.asarray(point_world, float)
-        pos, vel, acc = res.point_kinematics(target, pw)
+        rel = f" seen from {ref}" if ref else ""
+        if name in SPECIAL and name not in KINEMATIC:
+            return t, orientation(name, relative_motion(res, target, pw, ref)[5])[:, SPECIAL[name].index(comp)], f"{name}: {comp} [{target}]{rel}" + ("" if unit == "-" else f" ({unit})")
+        if name == "Angle from 3 points":
+            fix = lambda n, x: np.tile(np.asarray(x, float), (len(t), 1)) if n is None else res.point_kinematics(n, x)[0]
+            if corner is None or ref_point is None: raise ValueError("this angle needs three points")
+            c = fix(*corner); a = fix(target, pw) - c; b = fix(ref, ref_point) - c
+            if min(np.linalg.norm(a, axis=1).min(), np.linalg.norm(b, axis=1).min()) < 1e-9: raise ValueError("a point lies on the corner point; the angle is undefined")
+            return t, np.degrees(np.arctan2(np.linalg.norm(np.cross(a, b), axis=1), (a * b).sum(1))), f"Angle {target} - {corner[0] or 'ground'} - {ref or 'ground'} (deg)"
+        pos, vel, acc, w, al, _ = relative_motion(res, target, pw, ref, ref_point)
+        if comp in ("Radial", "Tangential", "Normal"):
+            d, y = (pos, vel) if comp == "Radial" else (vel, acc); L = np.linalg.norm(d, axis=1); ok = L > 1e-9; e = d / np.where(ok, L, 1.0)[:, None]
+            y = np.linalg.norm(np.cross(e, y), axis=1) if comp == "Normal" else (e * y).sum(1)
+            return t, np.where(ok, y, np.nan) * scale, f"{name} {comp.lower()} [{target}]{rel} ({unit})"      # no direction at zero distance or speed
         if name == "Position of point": y = pos
         elif name == "Linear velocity": y = vel
         elif name == "Linear acceleration": y = acc
-        elif name == "Angular velocity": y = res.w[:, i]
-        elif name == "Angular acceleration": y = res.alpha[:, i]
+        elif name == "Angular velocity": y = w
+        elif name == "Angular acceleration": y = al
         elif name == "Translational momentum": y = p.mass * res.v[:, i]
         elif name == "Angular momentum (about COM)":
-            from .core import quat_to_mat
             I0 = np.array(p.inertia)
             y = np.array([quat_to_mat(q) @ I0 @ quat_to_mat(q).T @ w for q, w in zip(res.q[:, i], res.w[:, i])])
-        return t, _comp(y, comp) * scale, f"{lab} [{target}] ({unit})"
+        return t, _comp(y, comp) * scale, f"{lab} [{target}]{rel if name in KINEMATIC else ''} ({unit})"
     if entry[1] == "joint":
         k = res.joint_names.index(target)
         if name == "Reaction force": y = res.joint_force[:, k] if frame == "world" else res.joint_force_local[:, k]
@@ -74,7 +151,8 @@ def evaluate(res: RunResult, project, category: str, name: str, target: str, com
         return t, _comp(y, comp), f"{lab} [{target}] ({unit})"
     if entry[1] == "contact":                               # target 'A | B': force on A from B
         a, b = target.split(" | ")
-        y = res.contact_force[target] if target in res.contact_force else -res.contact_force[f"{b} | {a}"]
+        src = res.friction_force if name == "Contact friction force" else res.contact_force
+        y = src[target] if target in src else -src[f"{b} | {a}"]
         return t, _comp(y, comp), f"{lab} on {a} from {b} (N)"
     if entry[1] == "motion":
         lin = project.scene.joint(target).kind == "prismatic"
@@ -92,5 +170,12 @@ def evaluate(res: RunResult, project, category: str, name: str, target: str, com
         if name == "Motor power":
             return t, res.motor_power[target], f"Motor power [{target}] (W)"
         return t, y, f"Motor effort [{target}] (N·m or N)"
-    if name == "Total kinetic energy": return t, res.ke, "Kinetic energy (J)"
-    return t, res.pe - res.pe[0], "Potential energy change (J)"
+    y = np.zeros(len(t))
+    for p in project.scene.parts:
+        if p.fixed or target not in ("", ALL, p.name): continue
+        i = res.body(p.name)
+        if name == "Potential energy change": y -= p.mass * (res.r[:, i] - res.r[0, i]) @ np.asarray(res.gravity)
+        if name in ("Total kinetic energy", "Translational kinetic energy"): y += 0.5 * p.mass * (res.v[:, i] ** 2).sum(1)
+        if name in ("Total kinetic energy", "Angular kinetic energy"):
+            wl = np.einsum("tji,tj->ti", _mats(res, i), res.w[:, i]); y += 0.5 * np.einsum("ti,ij,tj->t", wl, np.array(p.inertia), wl)
+    return t, y, f"{name} [{target or ALL}] (J)"
