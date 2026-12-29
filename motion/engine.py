@@ -12,7 +12,8 @@ import numpy as np
 from .core import Model, Gravity, SpringDamper, AppliedForce, quat_to_mat, quat_from_mat
 from .loads import part_loads
 from .rigid import simulate_rigid
-from .scene import Scene, GROUND, MOTOR_JOINTS
+from .functions import corners
+from .scene import force_function, Scene, GROUND, MOTOR_JOINTS
 
 
 @dataclass
@@ -53,6 +54,8 @@ class RunResult:
     shared: dict = field(default_factory=dict)           # joint name or 'A | B' -> (T,) True where rigid bodies do not determine the load
     averaged: bool = False                               # forces and accelerations are means over one output interval
     loads: list = field(default_factory=list)            # see motion/loads.py
+    reflected: dict = field(default_factory=dict)        # joint name -> (T,) reflected inertia (kg m2) or mass (kg) at the motor; nan: undefined
+    notes: list = field(default_factory=list)            # warnings for the user
     motor_power: dict = field(default_factory=dict)   # joint name -> (T,) W, effort x relative rate
 
     def body(self, name): return self.body_names.index(name)
@@ -135,9 +138,8 @@ class NativeEngine(Engine):
                 M.add_force(SpringDamper(a.index, a.local_point(pa), b.index, b.local_point(pb), k=p.get("k", 0.0),
                                          c=p.get("c", 0.0), L0=L0, k_exp=p.get("k_exp", 1.0), c_exp=p.get("c_exp", 1.0)))
             elif f.kind == "applied":
-                from .functions import Linear, Constant
                 b = body(p["part"])
-                fn = Constant(p.get("magnitude", 0.0))
+                fn = force_function(p.get("magnitude", 0.0))
                 M.add_force(AppliedForce(b.index, p["direction"], fn, b.local_point(p["point"]), p.get("frame", "world"), p.get("torque", False)))
             elif f.kind == "contact":
                 from .contact import ContactForce, CollisionShape
@@ -201,7 +203,7 @@ class NativeEngine(Engine):
         names = [b.name for b in M.bodies]
         jn = [j.name for j in scene.joints] + [c.name for c in scene.couplings if c.kind in ("gear", "rack")]
         F = np.zeros((T, len(jn), 3)); Mo = np.zeros_like(F); Fl = np.zeros_like(F); Ml = np.zeros_like(F)
-        eff = {}; pw = {}
+        eff = {}; pw = {}; refl = {}; notes = []
         pts = np.zeros_like(F); motion = {}
         for k, name in enumerate(jn):
             jt = self.joint_map[name]
@@ -212,13 +214,15 @@ class NativeEngine(Engine):
             if jt.kind in MOTOR_JOINTS:
                 motion[name], rate = res.joint_motion(jt)
                 if jt.driver is not None:
-                    eff[name] = res.driver_effort(jt); pw[name] = eff[name] * rate
+                    eff[name] = res.driver_effort(jt); pw[name] = eff[name] * rate; refl[name] = M.reflected_inertia(jt, res.frames)
+                    cs = corners(scene.joint(name).motor.function(), t_end)
+                    if cs: notes.append(f"motor on '{name}': the speed jumps at t = " + ", ".join(f"{c:.4g}" for c in cs[:6]) + " s. The force there would be infinite; it is missing from the results.")
         out = RunResult(np.array([f.t for f in res.frames]), names, r, q, v, w, a, al, jn, F, Mo, Fl, Ml, eff,
                         res.kinetic_energy(), res.potential_energy(self.gravity), res.constraint_residual(),
                         dof, red, res.initial_residual, r[0].copy() if T else None, self.name, [], self.gravity)
         out.joint_motion, out.joint_point = motion, pts
         out.coupling_effort = {c.name: res.coupling_effort(self.joint_map[c.name]) for c in scene.couplings}
-        out.motor_power = pw; out.redundancy = rep
+        out.motor_power = pw; out.reflected, out.notes = refl, notes; out.redundancy = rep
         def add(pair, F, P, Mo):
             key = f"{names[pair[0]]} | {names[pair[1]]}"
             if key in out.contact_force:                                   # same pair in two contacts: one resultant

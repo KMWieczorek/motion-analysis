@@ -31,6 +31,9 @@ CATALOG = {
         ("Potential energy change", "none", "J", 1.0),
         ("Motor power", "motor", "W", 1.0),
     ],
+    "Motor sizing": [
+        ("Reflected load inertia / mass", "motor", "kg·m² or kg", 1.0),
+    ],
 }
 
 
@@ -83,6 +86,9 @@ def evaluate(res: RunResult, project, category: str, name: str, target: str, com
         return t, res.coupling_effort[target], f"{'Force' if lin else 'Torque'} on driven part [{target}] ({'N' if lin else 'N·m'})"
     if entry[1] == "motor":
         y = res.motor_effort[target]
+        if name.startswith("Reflected"):
+            lin = project.scene.joint(target).kind == "prismatic"
+            return t, res.reflected[target], f"Reflected load {'mass' if lin else 'inertia'} [{target}] ({'kg' if lin else 'kg·m²'})"
         if name == "Motor power":
             return t, res.motor_power[target], f"Motor power [{target}] (W)"
         return t, y, f"Motor effort [{target}] (N·m or N)"

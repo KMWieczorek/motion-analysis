@@ -476,6 +476,7 @@ class MainWindow(W.QMainWindow):
             txt += "\nZero reaction force/moment assigned in (redundant): " + ", ".join(f"{n} ({d} of {t} rows)" for n, (d, t) in rep.items())
             txt += "\nWhich joint of a dependent set is blamed follows the order the joints were added. Reactions there are not reliable; remove the redundancy (joints that lock less, such as inline or spherical) or choose bushings under Study."
         if res is not None:
+            for n in res.notes: txt += "\nNote: " + n
             if res.shared: txt += "\nLoads not determined by rigid body mechanics (one possible split is shown): " + ", ".join(res.shared)
             if res.impacts:
                 txt += f"\nImpacts: {len(res.impacts)}" + "".join(f"\n  t = {x['t']:.4f} s: {x['a']} - {x['b']}, {np.linalg.norm(x['impulse']):.4g} N·s, at {x['speed'] * 1e3:.4g} mm/s" for x in res.impacts[:50])
@@ -595,6 +596,8 @@ class MainWindow(W.QMainWindow):
     def _replot(self):
         self.ax.clear(); self._style_ax()
         for lab, t, y in self.curves: self.ax.plot(t, y, label=lab, lw=1.6)
+        ys = np.concatenate([np.asarray(y, float)[np.isfinite(y)] for _, _, y in self.curves]) if self.curves else np.zeros(0)
+        if len(ys) and np.ptp(ys) < 1e-9 * np.abs(ys).max(): m = ys.mean(); self.ax.set_ylim(m - 0.1 * abs(m), m + 0.1 * abs(m))        # constant: do not magnify round-off
         if self.curves:
             lg = self.ax.legend(fontsize=8, facecolor="#2b2d31", edgecolor="#555"); [x.set_color("#ddd") for x in lg.get_texts()]
         self._cursor = self.ax.axvline(0, color="#ffd400", lw=1) if self.curves else None

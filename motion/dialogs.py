@@ -5,9 +5,11 @@ from __future__ import annotations
 import math
 
 import numpy as np
+from PySide6.QtCore import Signal
 from PySide6 import QtCore, QtWidgets as W
 
-from .scene import JointDef, MotorDef, ForceDef, CouplingDef, GROUND, JOINT_KINDS, MOTOR_JOINTS, COUPLING_KINDS, BUSHING
+from .functions import SEGMENTS
+from .scene import JointDef, MotorDef, ForceDef, CouplingDef, GROUND, JOINT_KINDS, MOTOR_JOINTS, COUPLING_KINDS, BUSHING, MOTOR_KINDS, QUANTITIES, FORCE_PROFILES, force_function
 
 
 def _spin(lo=-1e9, hi=1e9, val=0.0, dec=6, suffix=""):
@@ -66,6 +68,64 @@ class BushingDialog(W.QDialog):
         bb = W.QDialogButtonBox(W.QDialogButtonBox.Ok | W.QDialogButtonBox.Cancel); bb.accepted.connect(self.accept); bb.rejected.connect(self.reject); l.addWidget(bb)
 
 
+class SegmentTable(W.QWidget):
+    """Rows: segment end, value at the end, shape. The first segment starts at the start values above the table."""
+    changed = Signal()                  # a Qt signal: Qt drops the connection itself when the dialog goes away
+
+    def __init__(self, name):
+        super().__init__(); v = W.QVBoxLayout(self); v.setContentsMargins(0, 0, 0, 0); h = W.QHBoxLayout(); v.addLayout(h)
+        self.x0 = _spin(val=0.0); self.y0 = _spin(val=0.0); h.addWidget(W.QLabel("Start at")); h.addWidget(self.x0); h.addWidget(W.QLabel("with value")); h.addWidget(self.y0)
+        self.t = W.QTableWidget(0, 3); self.t.setObjectName(name); self.t.setHorizontalHeaderLabels(["End", "Value", "Shape"]); self.t.verticalHeader().hide()
+        self.t.horizontalHeader().setSectionResizeMode(2, W.QHeaderView.Stretch); self.t.setColumnWidth(0, 150); self.t.setColumnWidth(1, 170); self.t.setMinimumWidth(520); self.t.setFixedHeight(150); v.addWidget(self.t)
+        b = W.QHBoxLayout(); v.addLayout(b); self.add = W.QPushButton("Add segment"); self.rem = W.QPushButton("Remove last segment"); b.addWidget(self.add); b.addWidget(self.rem)
+        self.add.clicked.connect(lambda: self.row()); self.rem.clicked.connect(lambda: self.t.setRowCount(max(1, self.t.rowCount() - 1))); self.row()
+
+    def row(self, x=None, y=0.0, kind="Cubic"):
+        k = self.t.rowCount(); x = x if x is not None else (self.t.cellWidget(k - 1, 0).value() if k else 0.0) + 1.0; self.t.insertRow(k)
+        c = W.QComboBox(); c.addItems(list(SEGMENTS)); c.setCurrentText(kind)
+        for j, w in enumerate((_spin(val=x), _spin(val=y), c)):
+            self.t.setCellWidget(k, j, w); (w.currentTextChanged if w is c else w.valueChanged).connect(self._emit)
+
+    def _emit(self, *_): self.changed.emit()
+
+    def set(self, p, a):
+        self.x0.setValue(p.get("x0", 0.0)); self.y0.setValue(p.get("y0", 0.0) / a); self.t.setRowCount(0)
+        for x, y, k in p["rows"]: self.row(x, y / a, k)
+
+    def get(self, a):
+        w = self.t.cellWidget
+        return dict(x0=self.x0.value(), y0=self.y0.value() * a, rows=[[w(k, 0).value(), w(k, 1).value() * a, w(k, 2).currentText()] for k in range(self.t.rowCount())])
+
+
+class ProfileRows:
+    """Input rows for segments, data points and expressions, shared by motors and forces."""
+    def __init__(self, form, prefix, expr):
+        self.seg = SegmentTable(prefix + "_segments"); self.data = W.QPlainTextEdit("0, 0\n1, 90\n2, 0"); self.data.setMaximumHeight(70)
+        self.method = W.QComboBox(); self.method.addItems(["akima", "cubic", "linear"]); self.expr = W.QLineEdit(expr)
+        self.against = W.QComboBox(); self.against.setObjectName(prefix + "_against"); self.against.addItems(["Time (s)", "Cycle angle (deg)"]); self.cycle = _spin(1e-6, 1e6, 1.0, suffix=" s")
+        self.rows = [(("segments", "data"), "Against", self.against), (("segments", "data"), "Time of one cycle", self.cycle), (("segments",), "Segments", self.seg),
+                     (("data",), "Interpolation", self.method), (("data",), "x, value", self.data), (("expression",), "f(t)", self.expr)]
+        self.form = form
+
+    def show(self, kind):
+        for ks, _, w in self.rows: self.form.setRowVisible(w, kind in ks and (w is not self.cycle or self.against.currentIndex() == 1))
+
+    def get(self, kind, a):
+        if kind == "expression": return dict(text=self.expr.text())
+        if kind == "segments": p = self.seg.get(a)
+        else:
+            rows = [r.replace(";", ",").split(",") for r in self.data.toPlainText().strip().splitlines() if r.strip()]
+            p = {"t": [float(r[0]) for r in rows], "y": [float(r[1]) * a for r in rows], "method": self.method.currentText()}
+        if self.against.currentIndex() == 1: p["cycle"] = self.cycle.value()
+        return p
+
+    def set(self, kind, p, a):
+        if kind == "expression": self.expr.setText(p["text"]); return
+        if p.get("cycle"): self.against.setCurrentIndex(1); self.cycle.setValue(p["cycle"])
+        if kind == "segments": self.seg.set(p, a)
+        else: self.data.setPlainText("\n".join(f"{t:.12g}, {y / a:.12g}" for t, y in zip(p["t"], p["y"]))); self.method.setCurrentText(p.get("method", "akima"))
+
+
 class JointDialog(W.QDialog):
     def __init__(self, parent, part_names, joint: JointDef | None = None, request_pick=None, next_name="Joint1"):
         super().__init__(parent)
@@ -88,31 +148,31 @@ class JointDialog(W.QDialog):
         self.mbox = W.QGroupBox("Motor on this joint"); self.mbox.setCheckable(True); self.mbox.setChecked(False); self.mbox.setObjectName("motor_group")
         ml = W.QFormLayout(self.mbox)
         self.mkind = W.QComboBox(); self.mkind.setObjectName("motor_kind")
-        self.mkind.addItems(["constant", "oscillating", "distance", "data", "expression"])
+        self.mkind.addItems(MOTOR_KINDS)
         ml.addRow("Motion", self.mkind)
         self.p_speed = _spin(val=60.0); self.p_speed.setObjectName("motor_speed")
         self.p_amp = _spin(val=30.0); self.p_freq = _spin(val=1.0); self.p_phase = _spin(); self.p_off = _spin()
         self.p_disp = _spin(val=90.0); self.p_t0 = _spin(val=0.0); self.p_dur = _spin(val=1.0)
-        self.p_data = W.QPlainTextEdit("0, 0\n1, 90\n2, 0"); self.p_data.setMaximumHeight(70)
-        self.p_data_method = W.QComboBox(); self.p_data_method.addItems(["akima", "cubic", "linear"])
-        self.p_expr = W.QLineEdit("45*sin(2*pi*t)")
+        self.prof = ProfileRows(ml, "motor", "45*pi/180*sin(2*pi*t)"); self.quant = W.QComboBox(); self.quant.setObjectName("motor_quantity"); self.quant.addItems(QUANTITIES)
         self.unit_lbl = W.QLabel()
         ml.addRow(self.unit_lbl)
         self.rows = {
             "constant": [("Speed", self.p_speed)],
             "oscillating": [("Amplitude", self.p_amp), ("Frequency (Hz)", self.p_freq), ("Phase (deg)", self.p_phase), ("Offset", self.p_off)],
             "distance": [("Total displacement", self.p_disp), ("Start (s)", self.p_t0), ("Duration (s)", self.p_dur)],
-            "data": [("Interpolation", self.p_data_method), ("t [s], value", self.p_data)],
-            "expression": [("f(t) in rad or m", self.p_expr)],
         }
         self._mrows = []
         for k, lst in self.rows.items():
             for lab, w in lst:
-                lw = W.QLabel(lab); ml.addRow(lw, w); self._mrows.append((k, lw, w))
-        f.addRow(self.mbox); f.addRow(self.bush); self.bush.toggled.connect(self._refresh)
-        bb = W.QDialogButtonBox(W.QDialogButtonBox.Ok | W.QDialogButtonBox.Cancel); bb.accepted.connect(self.accept); bb.rejected.connect(self.reject)
+                lw = W.QLabel(lab); ml.addRow(lw, w); self._mrows.append(((k,), lw, w))
+        lw = W.QLabel("Values are"); ml.addRow(lw, self.quant); self._mrows.append((("segments", "data", "expression"), lw, self.quant))
+        for ks, lab, w in self.prof.rows: ml.addRow(lab, w)
+        self.err = W.QLabel(); self.err.setWordWrap(True); self.err.setObjectName("joint_error"); self.err.setStyleSheet("color:#ff8a80")
+        f.addRow(self.mbox); f.addRow(self.bush); f.addRow(self.err); self.bush.toggled.connect(self._refresh)
+        bb = W.QDialogButtonBox(W.QDialogButtonBox.Ok | W.QDialogButtonBox.Cancel); bb.accepted.connect(self._ok); bb.rejected.connect(self.reject)
         f.addRow(bb)
-        self.kind.currentTextChanged.connect(self._refresh); self.mkind.currentTextChanged.connect(self._refresh)
+        self.prof.seg.changed.connect(self.err.clear)
+        for c in (self.kind, self.mkind, self.quant, self.prof.against): c.currentTextChanged.connect(self._refresh)
         if joint:
             self.kind.setCurrentText(joint.kind); self.a.setCurrentText(joint.a); self.b.setCurrentText(joint.b)
             self.point.set(np.array(joint.point) * 1e3); self.axis.set(joint.axis)
@@ -124,7 +184,7 @@ class JointDialog(W.QDialog):
     def _rot(self): return self.kind.currentText() != "prismatic"
 
     def _refresh(self):
-        kd = self.kind.currentText(); can = kd in MOTOR_JOINTS; self.help.setText(HELP[kd])
+        self.err.clear(); kd = self.kind.currentText(); can = kd in MOTOR_JOINTS; self.help.setText(HELP[kd])
         for w in (self.axis2, self.axis2_l): w.setVisible(kd in ("universal", "perpendicular"))
         for w in (self.lead, self.lead_l): w.setVisible(kd == "screw")
         for w in self.bush.findChildren(W.QWidget): w.setVisible(self.bush.isChecked())
@@ -132,10 +192,22 @@ class JointDialog(W.QDialog):
         if not can: self.mbox.setChecked(False)
         k = self.mkind.currentText()
         for kk, lw, w in self._mrows:
-            lw.setVisible(kk == k); w.setVisible(kk == k)
-        self.unit_lbl.setText("Speed in rpm, angles in degrees" if self._rot() else "Speed in mm/s, lengths in mm")
+            lw.setVisible(k in kk); w.setVisible(k in kk)
+        self.prof.show(k)
+        n = ["", "/s", "/s²"][self.quant.currentIndex()] if k in ("segments", "data", "expression") else ""
+        if k == "expression": u = f"Value in {'rad' if self._rot() else 'm'}{n}, t in seconds"
+        elif k in ("segments", "data"): u = f"Values in {'deg' if self._rot() else 'mm'}{n}"
+        else: u = "Speed in rpm, angles in degrees" if self._rot() else "Speed in mm/s, lengths in mm"
+        self.unit_lbl.setText(u + (". The motion starts at 0." if n else ""))
         self.p_speed.setSuffix(" rpm" if self._rot() else " mm/s")
         for w in (self.p_amp, self.p_disp, self.p_off): w.setSuffix(" deg" if self._rot() else " mm")
+
+    def _ok(self):
+        try:
+            m = self.result().motor
+            if m: m.function().value(0.0)
+        except Exception as ex: self.err.setText(f"Motor not usable: {ex}"); return
+        self.accept()
 
     def _pick(self):
         if self.request_pick:
@@ -158,9 +230,7 @@ class JointDialog(W.QDialog):
         elif m.kind == "oscillating":
             self.p_amp.setValue(p["amplitude"] * a); self.p_freq.setValue(p["freq_hz"]); self.p_phase.setValue(math.degrees(p.get("phase", 0))); self.p_off.setValue(p.get("offset", 0) * a)
         elif m.kind == "distance": self.p_disp.setValue(p["displacement"] * a); self.p_t0.setValue(p["start"]); self.p_dur.setValue(p["duration"])
-        elif m.kind == "data":
-            self.p_data.setPlainText("\n".join(f"{t}, {y * a}" for t, y in zip(p["t"], p["y"]))); self.p_data_method.setCurrentText(p.get("method", "akima"))
-        elif m.kind == "expression": self.p_expr.setText(p["text"])
+        else: self.quant.setCurrentText(p.get("quantity", "displacement")); self.prof.set(m.kind, p, 1 / a)
 
     def result(self) -> JointDef:
         rot = self._rot(); a = math.pi / 180 if rot else 1e-3
@@ -170,10 +240,7 @@ class JointDialog(W.QDialog):
             if k == "constant": p = {"speed": self.p_speed.value() * (2 * math.pi / 60 if rot else 1e-3)}
             elif k == "oscillating": p = {"amplitude": self.p_amp.value() * a, "freq_hz": self.p_freq.value(), "phase": math.radians(self.p_phase.value()), "offset": self.p_off.value() * a}
             elif k == "distance": p = {"displacement": self.p_disp.value() * a, "start": self.p_t0.value(), "duration": self.p_dur.value()}
-            elif k == "data":
-                rows = [r.replace(";", ",").split(",") for r in self.p_data.toPlainText().strip().splitlines() if r.strip()]
-                p = {"t": [float(r[0]) for r in rows], "y": [float(r[1]) * a for r in rows], "method": self.p_data_method.currentText()}
-            else: p = {"text": self.p_expr.text()}
+            else: p = {**self.prof.get(k, a), "quantity": self.quant.currentText()}
             motor = MotorDef(k, p)
         ax = np.array(self.axis.get(), float)
         return JointDef(self.name.text().strip() or "Joint", self.kind.currentText(), self.a.currentText(), self.b.currentText(),
@@ -325,17 +392,52 @@ class ForceDialog(W.QDialog):
         self.mag = _spin(val=10.0, suffix=" N or N·m"); self.mag.setObjectName("force_mag")
         self.frame = W.QComboBox(); self.frame.addItems(["world", "body"])
         for lab, w in (("Name", self.name), ("Part", self.part), ("", self.torque), ("Point of application (world)", self.point),
-                       ("Direction", self.dir), ("Frame", self.frame), ("Magnitude (constant)", self.mag)):
+                       ("Direction", self.dir), ("Frame", self.frame)):
             f.addRow(lab, w)
-        bb = W.QDialogButtonBox(W.QDialogButtonBox.Ok | W.QDialogButtonBox.Cancel); bb.accepted.connect(self.accept); bb.rejected.connect(self.reject); f.addRow(bb)
+        self.prof = W.QComboBox(); self.prof.setObjectName("force_profile"); self.prof.addItems(FORCE_PROFILES); f.addRow("Magnitude over time", self.prof); u = " N or N·m"
+        self.v = {n: _spin(val=v, suffix=s) for n, v, s in (("initial", 0.0, u), ("final", 10.0, u), ("start", 0.0, " s"), ("end", 1.0, " s"),
+                                                            ("amplitude", 10.0, u), ("freq_hz", 1.0, " Hz"), ("average", 0.0, u), ("phase", 0.0, " deg"))}
+        lab = dict(initial="Initial value", final="Final value", start="Start time", end="End time", amplitude="Amplitude", freq_hz="Frequency", average="Average", phase="Phase")
+        f.addRow("Magnitude", self.mag)
+        for n, w in self.v.items(): w.setObjectName("force_" + n); f.addRow(lab[n], w)
+        self.rows = ProfileRows(f, "force", "10*sin(2*pi*t)"); self.form = f
+        for ks, l, w in self.rows.rows: f.addRow(l, w)
+        self.err = W.QLabel(); self.err.setWordWrap(True); self.err.setObjectName("force_error"); self.err.setStyleSheet("color:#ff8a80"); f.addRow(self.err)
+        self.rows.seg.changed.connect(self.err.clear)
+        for c in (self.prof, self.rows.against): c.currentTextChanged.connect(self._refresh)
+        bb = W.QDialogButtonBox(W.QDialogButtonBox.Ok | W.QDialogButtonBox.Cancel); bb.accepted.connect(self._ok); bb.rejected.connect(self.reject); f.addRow(bb)
         if force:
             p = force.params; self.part.setCurrentText(p["part"]); self.torque.setChecked(p.get("torque", False))
-            self.point.set(np.array(p["point"]) * 1e3); self.dir.set(p["direction"]); self.mag.setValue(p["magnitude"]); self.frame.setCurrentText(p.get("frame", "world"))
+            self.point.set(np.array(p["point"]) * 1e3); self.dir.set(p["direction"]); self.frame.setCurrentText(p.get("frame", "world"))
+            m = p["magnitude"]; m = m if isinstance(m, dict) else dict(kind="constant", value=m); k = m["kind"]; self.prof.setCurrentText(k)
+            if k == "constant": self.mag.setValue(m["value"])
+            elif k in ("step", "harmonic"):
+                for n, w in self.v.items():
+                    if n in m: w.setValue(math.degrees(m[n]) if n == "phase" else m[n])
+            else: self.rows.set(k, m, 1.0)
+        self._refresh()
+
+    def _refresh(self):
+        self.err.clear(); k = self.prof.currentText(); self.form.setRowVisible(self.mag, k == "constant"); self.rows.show(k)
+        for n, w in self.v.items(): self.form.setRowVisible(w, n in dict(step=("initial", "final", "start", "end"), harmonic=("amplitude", "freq_hz", "average", "phase")).get(k, ()))
+        self.adjustSize()
+
+    def _magnitude(self):
+        k = self.prof.currentText(); g = lambda *ns: {n: self.v[n].value() for n in ns}
+        if k == "constant": return self.mag.value()
+        if k == "step": return dict(kind=k, **g("initial", "final", "start", "end"))
+        if k == "harmonic": return dict(kind=k, **g("amplitude", "freq_hz", "average"), phase=math.radians(self.v["phase"].value()))
+        return dict(kind=k, **self.rows.get(k, 1.0))
+
+    def _ok(self):
+        try: force_function(self._magnitude()).value(0.0)
+        except Exception as ex: self.err.setText(f"Force not usable: {ex}"); return
+        self.accept()
 
     def result(self) -> ForceDef:
         d = np.array(self.dir.get(), float); d = d / np.linalg.norm(d) if np.linalg.norm(d) else d
         return ForceDef(self.name.text() or "Force", "applied", dict(part=self.part.currentText(), point=(np.array(self.point.get()) * 1e-3).tolist(),
-                        direction=d.tolist(), magnitude=self.mag.value(), torque=self.torque.isChecked(), frame=self.frame.currentText()))
+                        direction=d.tolist(), magnitude=self._magnitude(), torque=self.torque.isChecked(), frame=self.frame.currentText()))
 
 
 class ContactDialog(W.QDialog):

@@ -14,6 +14,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+import math
+
 import numpy as np
 from scipy.integrate import solve_ivp, BDF
 
@@ -756,6 +758,23 @@ class Model:
                 o = self.col[b]
                 if free(idx, A[idx][:, o:o + 6]): keys.append(key); break
         return jn, keys
+
+    def reflected_inertia(self, joint, frames):
+        """Inertia (kg m2) or mass (kg) felt by the motor of this joint: effort per unit of motor acceleration, other motors holding
+        their own motion. For a mechanism with one motor and no other freedom this is 2 x kinetic energy / speed^2.
+        Gravity, applied forces, contacts and flexible joints are not included. nan where the motion is locked or the motor is redundant."""
+        out = np.full(len(frames), np.nan); d = self.row_of(joint.driver)
+        for k, fr in enumerate(frames):
+            _, G, _, _ = self._assemble(fr.S, fr.t, False, False); H = G.copy()                     # H = G M^-1/2
+            for bi in self.dyn_idx:
+                b = self.bodies[bi]; c = self.col[bi]; e, Q = np.linalg.eigh(fr.S.A[bi] @ b.inertia @ fr.S.A[bi].T)
+                H[:, c:c + 3] /= math.sqrt(b.mass); H[:, c + 3:c + 6] = H[:, c + 3:c + 6] @ (Q / np.sqrt(e))
+            g = H[d]; R = np.delete(H, d, axis=0); R = R[np.linalg.norm(R, axis=1) > 1e-14]
+            if len(R):
+                _, s, V = np.linalg.svd(R / np.linalg.norm(R, axis=1)[:, None], full_matrices=False); V = V[s > 1e-8 * s[0]]; p = g - V.T @ (V @ g); p -= V.T @ (V @ p)
+            else: p = g
+            if np.linalg.norm(p) > 1e-6 * np.linalg.norm(g): out[k] = 1 / (p @ p)
+        return out
 
     def redundancy_report(self):
         """{joint name: (rows dropped, rows total)} at the initial configuration (only joints with dropped rows)."""

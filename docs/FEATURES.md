@@ -79,6 +79,11 @@ default stiffness is our own choice.
 | Cycle settings (cycle rate or cycle time) for cycle-angle profiles | R | `HIDD_MOTION_STUDY_PROPERTIES` |
 | Element reuse across studies | R+ | `c_motion_element_reuse` |
 
+Built: motor and force profiles constant, oscillating / harmonic, distance, step, segments, data points, expression; motor values as displacement, velocity or
+acceleration; segments and data against time or cycle angle. Segment shapes: `r_segment_type_function_defs` (its "Cycloidal" has the same formula as Quarter-Cosine; a true
+cycloid is added as "Cycloid (true)"). Own choices: motion given by speed or acceleration starts at 0; step uses the cubic shape. Not built: results as the variable,
+function files, custom segment types, event-based servo motors.
+
 ## 6. Contact (`c_component_contact`, `HIDD_DVE_SIM_3DCONTACT`, `c_curve_curve_*`, `t_grouping_components_contact`)
 
 Built: rigid contact without penetration (standard) and the elastic law of the help (optional); see ENGINE.md.
@@ -112,6 +117,11 @@ Plot options: X, Y, Z components or magnitude; optional reference part and alter
 Sensors from results (max, min, average, RMS, value at time) with alert conditions (greater, less, between, ...).
 
 ## 9. Other analyses
+
+Built: reflected load (inertia or mass at the motor), plot category "Motor sizing". Own definition, because the help gives no formula: effort per unit of motor
+acceleration, which equals 2 x kinetic energy / speed^2 for a mechanism with one motor. SolidWorks also includes gravity, friction and applied forces; here these are
+left out (see the motor torque plot for them), so the numbers can differ from SolidWorks. Contacts and flexible joints are not included either.
+
 
 Built: "Export loads (FEA)" writes all loads of every part over time, format in LOADS_FORMAT.md. Reading it in the FEA app is not built.
 

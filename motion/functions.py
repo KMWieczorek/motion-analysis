@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import numpy as np
-from scipy.interpolate import Akima1DInterpolator, CubicSpline
+from scipy.interpolate import Akima1DInterpolator, CubicSpline, PPoly
 
 
 class Function:
@@ -39,25 +39,120 @@ class Harmonic(Function):
 
 
 class Data(Function):
-    """Interpolated data set: 'akima', 'cubic' or 'linear' (the three SolidWorks methods)."""
+    """Interpolated data set: 'akima', 'cubic' or 'linear' (the three SolidWorks methods). Outside the data the end value is held."""
     def __init__(self, t, y, method="akima"):
         t = np.asarray(t, float); y = np.asarray(y, float)
+        if len(t) < 2 or len(t) != len(y) or np.any(np.diff(t) <= 0): raise ValueError("data points: needs at least 2 rows with rising times")
         self.method = method
-        if method == "akima": self._f = Akima1DInterpolator(t, y)
-        elif method == "cubic": self._f = CubicSpline(t, y)
-        elif method == "linear":
-            self._f = lambda x: np.interp(x, t, y)
+        if method == "akima": f = Akima1DInterpolator(t, y)
+        elif method == "cubic": f = CubicSpline(t, y)
+        elif method == "linear": f = PPoly(np.array([np.diff(y) / np.diff(t), y[:-1]]), t)
         else: raise ValueError(method)
-        self._t, self._y = t, y
-        if method != "linear":
-            self._d1, self._d2 = self._f.derivative(1), self._f.derivative(2)
-    def value(self, t): return float(self._f(t))
-    def d1(self, t):
-        if self.method == "linear":
-            i = min(max(np.searchsorted(self._t, t) - 1, 0), len(self._t) - 2)
-            return float((self._y[i + 1] - self._y[i]) / (self._t[i + 1] - self._t[i]))
-        return float(self._d1(t))
-    def d2(self, t): return 0.0 if self.method == "linear" else float(self._d2(t))
+        self._t, self._y, self._f = t, y, f; self._d1, self._d2 = f.derivative(1), f.derivative(2)
+    def value(self, t): return float(self._f(min(max(t, self._t[0]), self._t[-1])))
+    def d1(self, t): return float(self._d1(t)) if self._t[0] <= t <= self._t[-1] else 0.0
+    def d2(self, t): return float(self._d2(t)) if self._t[0] <= t <= self._t[-1] and self.method != "linear" else 0.0
+    @property
+    def breaks(self): return list(self._t)
+
+
+# Segment types and shapes from the SolidWorks 2022 help, r_segment_type_function_defs: s(x) from 0 to 1 on x = 0..1.
+# "Cycloidal" is listed there with the same formula as Quarter-Cosine; a true cycloid is x - sin(2 pi x)/(2 pi), added here as "Cycloid (true)".
+_P = np.polynomial.Polynomial
+def _poly(*c): p = _P(c); return p, p.deriv(1), p.deriv(2)
+_h, _pi = np.pi / 2, np.pi
+_qc = (lambda x: 1 - np.cos(_h * x), lambda x: _h * np.sin(_h * x), lambda x: _h * _h * np.cos(_h * x))
+SEGMENTS = {
+    "Cubic": _poly(0, 0, 3, -2),
+    "Quarter-Sine": (lambda x: np.sin(_h * x), lambda x: _h * np.cos(_h * x), lambda x: -_h * _h * np.sin(_h * x)),
+    "Quarter-Cosine": _qc,
+    "Half-Cosine": (lambda x: (1 - np.cos(_pi * x)) / 2, lambda x: _pi / 2 * np.sin(_pi * x), lambda x: _pi**2 / 2 * np.cos(_pi * x)),
+    "3-4-5-Polynomial": _poly(0, 0, 0, 10, -15, 6),
+    "4-5-6-7-Polynomial": _poly(0, 0, 0, 0, 35, -84, 70, -20),
+    "5-6-7-8-9-Polynomial": _poly(0, 0, 0, 0, 0, 126, -420, 540, -315, 70),
+    "Cycloidal": _qc,
+    "Quadratic": _poly(0, 0, 1),
+    "Linear": _poly(0, 1),
+    "Cycloid (true)": (lambda x: x - np.sin(2 * _pi * x) / (2 * _pi), lambda x: 1 - np.cos(2 * _pi * x), lambda x: 2 * _pi * np.sin(2 * _pi * x)),
+}
+
+
+class Segments(Function):
+    """Piecewise profile: starts at (x0, y0); rows = [end x, value at end, type]. Holds the end values outside."""
+    def __init__(self, rows, x0=0.0, y0=0.0):
+        self.x = np.array([x0] + [r[0] for r in rows], float); self.y = np.array([y0] + [r[1] for r in rows], float)
+        if not len(rows) or np.any(np.diff(self.x) <= 0): raise ValueError("segments: every segment must end later than it starts")
+        for r in rows:
+            if r[2] not in SEGMENTS: raise ValueError(f"unknown segment type '{r[2]}'")
+        self.s = [SEGMENTS[r[2]] for r in rows]
+    def _at(self, t, n):
+        if t < self.x[0] or t > self.x[-1]: return 0.0 if n else float(self.y[0] if t < self.x[0] else self.y[-1])
+        k = min(max(int(np.searchsorted(self.x, t, side="right")) - 1, 0), len(self.s) - 1); L = self.x[k + 1] - self.x[k]; d = self.y[k + 1] - self.y[k]
+        return float((self.y[k] if n == 0 else 0.0) + d * self.s[k][n]((t - self.x[k]) / L) / L**n)
+    def value(self, t): return self._at(t, 0)
+    def d1(self, t): return self._at(t, 1)
+    def d2(self, t): return self._at(t, 2)
+    @property
+    def breaks(self): return list(self.x)
+
+
+class Step(Segments):
+    """Force profile 'step': initial value, then a smooth (cubic) change to the final value between start and end time."""
+    def __init__(self, initial, final, start, end): super().__init__([[end, final, "Cubic"]], start, initial)
+
+
+class Cyclic(Function):
+    """f as a function of cycle angle (deg), repeated every T seconds."""
+    def __init__(self, f, T):
+        if T <= 0: raise ValueError("cycle time must be above 0")
+        self.f, self.T, self.k = f, float(T), 360.0 / T
+    def _x(self, t): return (t % self.T) * self.k
+    def value(self, t): return self.f.value(self._x(t))
+    def d1(self, t): return self.k * self.f.d1(self._x(t))
+    def d2(self, t): return self.k**2 * self.f.d2(self._x(t))
+    @property
+    def breaks(self): return [b / self.k for b in getattr(self.f, "breaks", [])] + [0.0, self.T]
+
+
+class Integral(Function):
+    """Displacement whose speed is f (n = 1) or whose acceleration is f (n = 2); starts at 0, with speed 0 for n = 2.
+    10-point Gauss integration between grid points and the corners of f; results are stored as the time advances."""
+    H = 0.01
+    _gx, _gw = np.polynomial.legendre.leggauss(10)
+    def __init__(self, f, n):
+        self.f, self.n = f, n; self.g = [0.0]; self.I = [(0.0, 0.0)]                   # (integral, double integral) at grid points
+        self.T = f.T if isinstance(f, Cyclic) else None; self.br = sorted(b for b in getattr(f, "breaks", []) if b > 0)
+    def _piece(self, a, b):
+        i = j = 0.0; off = 0.0 if self.T is None else self.T * np.floor((0.5 * (a + b)) / self.T)
+        cuts = [a] + [c + off for c in self.br if a + 1e-13 < c + off < b - 1e-13] + [b]
+        for p, q in zip(cuts, cuts[1:]):
+            x = 0.5 * (p + q) + 0.5 * (q - p) * self._gx; w = 0.5 * (q - p) * self._gw; y = np.array([self.f.value(v) for v in x])
+            i += float(w @ y); j += float(w @ (y * (b - x)))
+        return i, j
+    def _both(self, t):
+        if t < 0: return 0.0, 0.0
+        while self.g[-1] + self._step() <= t:
+            a, h = self.g[-1], self._step(); i, j = self._piece(a, a + h); I, J = self.I[-1]; self.I.append((I + i, J + I * h + j)); self.g.append(a + h)
+        k = int(np.searchsorted(self.g, t, side="right")) - 1; a = self.g[k]; I, J = self.I[k]
+        if t <= a: return I, J
+        i, j = self._piece(a, t); return I + i, J + I * (t - a) + j
+    def _step(self): return self.H if self.T is None else self.T / np.ceil(self.T / self.H)
+    def value(self, t): return self._both(t)[self.n - 1]
+    def d1(self, t): return self.f.value(t) if self.n == 1 else self._both(t)[0]
+    def d2(self, t): return self.f.d1(t) if self.n == 1 else self.f.value(t)
+
+
+def corners(f, t_end):
+    """Times where the speed of a motor function jumps (infinite force in a rigid model). Checks the corners of tabulated profiles."""
+    g = f.f if isinstance(f, Integral) else f; T = g.T if isinstance(g, Cyclic) else None; br = sorted(set(getattr(g, "breaks", []))); out = []
+    if T: br = sorted({b + k * T for b in br for k in range(int(t_end / T) + 1)})
+    m = f.value if isinstance(f, Integral) and f.n == 2 else f.d1
+    if isinstance(f, Integral) and f.n == 2: return []
+    for b in br:
+        if not 1e-9 < b < t_end - 1e-9: continue
+        e = 1e-7 * max(1.0, b); a, c = m(b - e), m(b + e)
+        if abs(a - c) > 1e-3 * max(abs(a), abs(c)) and abs(a - c) > 1e-4: out.append(float(b))
+    return out
 
 
 class Scaled(Function):

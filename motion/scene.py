@@ -6,7 +6,7 @@ from dataclasses import dataclass, field, asdict, replace
 
 import numpy as np
 
-from .functions import Linear, Harmonic, Data, Smoothstep, Expression, Constant, Function, CamTable, CamRise
+from .functions import Linear, Harmonic, Data, Smoothstep, Expression, Constant, Function, CamTable, CamRise, Segments, Step, Cyclic, Integral
 
 GROUND = "ground"
 JOINT_KINDS = ("revolute", "prismatic", "cylindrical", "spherical", "fixed", "universal", "screw", "planar",
@@ -14,7 +14,28 @@ JOINT_KINDS = ("revolute", "prismatic", "cylindrical", "spherical", "fixed", "un
 MOTOR_JOINTS = ("revolute", "prismatic", "cylindrical", "screw")          # rotation, except prismatic
 COUPLING_KINDS = ("gear", "rack", "ratio", "cam")
 BUSHING = {"kt": 1e7, "ct": 2e4, "kr": 1e4, "cr": 100.0}                   # N/m, N s/m, N m/rad, N m s/rad; own choice, not from a source
-MOTOR_KINDS = ("constant", "oscillating", "distance", "data", "expression")
+MOTOR_KINDS = ("constant", "oscillating", "distance", "segments", "data", "expression")
+FORCE_PROFILES = ("constant", "step", "harmonic", "segments", "data", "expression")
+QUANTITIES = ("displacement", "velocity", "acceleration")
+
+
+def table_function(kind, p) -> Function:
+    """segments: rows [[end x, value, type]...], x0, y0. data: t, y, method. expression: text. cycle: x is the cycle angle in deg, repeated
+    every cycle seconds."""
+    if kind == "segments": f = Segments(p["rows"], p.get("x0", 0.0), p.get("y0", 0.0))
+    elif kind == "data": f = Data(p["t"], p["y"], p.get("method", "akima"))
+    else: return Expression(p["text"])
+    return Cyclic(f, p["cycle"]) if p.get("cycle") else f
+
+
+def force_function(x) -> Function:
+    """magnitude of an applied force: number, or dict(kind=..., ...) with the force in N or N m."""
+    if not isinstance(x, dict): return Constant(x)
+    k = x["kind"]
+    if k == "constant": return Constant(x["value"])
+    if k == "step": return Step(x["initial"], x["final"], x["start"], x["end"])
+    if k == "harmonic": return Harmonic(x["amplitude"], x["freq_hz"], x.get("phase", 0.0), x.get("average", 0.0))
+    return table_function(k, x)
 
 
 @dataclass
@@ -33,7 +54,7 @@ class PartDef:
 class MotorDef:
     kind: str = "constant"
     # constant: speed ; oscillating: amplitude, freq_hz, phase, offset ; distance: displacement, start, duration
-    # data: t, y, method ; expression: text   (displacement in rad for revolute, m for prismatic)
+    # segments, data, expression: see table_function; quantity: displacement (rad or m), velocity or acceleration
     params: dict = field(default_factory=dict)
 
     def function(self) -> Function:
@@ -41,8 +62,10 @@ class MotorDef:
         if self.kind == "constant": return Linear(p.get("speed", 0.0))
         if self.kind == "oscillating": return Harmonic(p.get("amplitude", 0.0), p.get("freq_hz", 1.0), p.get("phase", 0.0), p.get("offset", 0.0))
         if self.kind == "distance": return Smoothstep(p.get("displacement", 0.0), p.get("start", 0.0), p.get("duration", 1.0))
-        if self.kind == "data": return Data(p["t"], p["y"], p.get("method", "akima"))
-        if self.kind == "expression": return Expression(p["text"])
+        if self.kind in ("segments", "data", "expression"):
+            f = table_function(self.kind, p); n = QUANTITIES.index(p.get("quantity", "displacement"))
+            if n == 0 and p.get("cycle") and abs(f.f.value(360.0) - f.f.value(0.0)) > 1e-9: raise ValueError("motor: a displacement over the cycle angle must end at the value it starts with")
+            return Integral(f, n) if n else f
         raise ValueError(self.kind)
 
 
@@ -85,7 +108,7 @@ class ForceDef:
     params: dict = field(default_factory=dict)
     # gravity: g=[gx,gy,gz]
     # spring: a, point_a, b, point_b (world at t0), k, c, free_length (None -> initial length), k_exp, c_exp
-    # applied: part, point, direction, magnitude (function dict), torque(bool), frame
+    # applied: part, point, direction, magnitude (number or dict, see force_function), torque(bool), frame
     # contact: parts (list of names) or group_a / group_b, k, exp, cmax, dmax, mu_s, mu_d, v_s, v_d
 
 
