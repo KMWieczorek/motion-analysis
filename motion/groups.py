@@ -72,6 +72,9 @@ def merge(scene):
         if pair[0] == pair[1]: notes.append(f"'{f.name}' acts inside one rigid group and has no effect."); continue
         for k in ("parts", "group_a", "group_b"):
             if p.get(k): p[k] = list(dict.fromkeys(name(x) for x in p[k]))
+        if p.get("curves"):
+            p["curves"] = [{**c, "part": name(c["part"])} for c in p["curves"]]
+            if p["curves"][0]["part"] == p["curves"][1]["part"]: notes.append(f"'{f.name}' acts inside one rigid group and has no effect."); continue
         forces.append(replace(f, params=p))
     events = []
     for e in scene.events:

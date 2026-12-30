@@ -1,7 +1,9 @@
 """Main window: 3D view with face picking, model tree, joints/motors/springs/forces, solve, animation, plots."""
 from __future__ import annotations
 
+import copy
 import csv
+import math
 import sys
 import time
 import traceback
@@ -14,16 +16,16 @@ from pyvistaqt import QtInteractor
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg, NavigationToolbar2QT
 from matplotlib.figure import Figure
 
-from . import crashlog
+from . import coil, crashlog, library
 from .core import quat_to_mat
-from .dialogs import EventChart, SettingsDialog, ArrowDialog, CsysDialog, SensorDialog, JointDialog, CouplingDialog, BushingDialog, SpringDialog, ForceDialog, ContactDialog, GravityDialog, GroupDialog, PartDialog, EventDialog, CollisionDialog
+from .dialogs import EventChart, LibraryDialog, SettingsDialog, ArrowDialog, CsysDialog, SensorDialog, JointDialog, CouplingDialog, BushingDialog, SpringDialog, ForceDialog, ContactDialog, GravityDialog, GroupDialog, PartDialog, EventDialog, CollisionDialog
 from .engine import NativeEngine, Engine
 from .loads import export_loads
 from .project import Project
-from .step_import import edge_path
+from .step_import import edge_path, outline
 from .quantities import ALL, CATALOG, COMPONENTS, KINEMATIC, components, evaluate, uses_reference, curve, in_units, raw_curve, sensor
 from .expressions import offered
-from .scene import GROUND, LINEAR, ForceDef, MOTOR_JOINTS, load_defaults, save_defaults
+from .scene import GROUND, LINEAR, ForceDef, MotorDef, MOTOR_JOINTS, load_defaults, save_defaults
 
 DARK = """
 QWidget { background:#2b2d31; color:#e6e6e6; font-size:10pt; }
@@ -113,6 +115,7 @@ class MainWindow(W.QMainWindow):
         self.a_plot = self._act(tb, "Plots", lambda: self.plot_dock.setVisible(True), "act_plots")
         self.a_csys = self._act(tb, "Coordinate system", self.add_csys, "act_add_csys", "Own axes for the components in plots")
         self.a_chart = self._act(tb, "Event chart", self.event_chart, "act_event_chart", "Table and time chart of all events")
+        self.a_lib = self._act(tb, "Library", self.open_library, "act_library", "Motors, springs and forces saved for other studies")
         self.a_set = self._act(tb, "Settings", self.edit_settings, "act_settings", "Accuracy, units and defaults of the study")
         self.a_coll = self._act(tb, "Collision check", self.check_collisions, "act_collisions", "Find overlaps between parts over the solved motion")
         self.a_csv = self._act(tb, "Export CSV", self.export_csv, "act_csv")
@@ -214,20 +217,50 @@ class MainWindow(W.QMainWindow):
 
     def _update_actions(self):
         has = self.project is not None
-        for a in (self.a_save, self.a_joint, self.a_coup, self.a_spring, self.a_force, self.a_contact, self.a_event, self.a_group, self.a_csys, self.a_chart, self.a_set, self.a_grav, self.a_dof, self.a_solve): a.setEnabled(has)
+        for a in (self.a_save, self.a_joint, self.a_coup, self.a_spring, self.a_force, self.a_contact, self.a_event, self.a_group, self.a_csys, self.a_chart, self.a_set, self.a_lib, self.a_grav, self.a_dof, self.a_solve): a.setEnabled(has)
         res = has and self.project.result is not None
         for a in (self.a_play, self.a_vec, self.a_arrows, self.a_sensor, self.a_coll, self.a_csv, self.a_loads): a.setEnabled(res)
         self.slider.setEnabled(res)
 
     def _draw_paths(self):
-        """Orange line for the curve of every path joint; it moves with part A."""
+        """Orange line for the curve of every path joint and curve contact; it moves with its part. self.paths: name -> actor, self.path_on: name -> part."""
         for n in getattr(self, "paths", {}): self.plotter.remove_actor(f"path_{n}")
-        self.paths = {}
+        self.paths, self.path_on = {}, {}; todo = []
         for j in self.project.scene.joints:
-            if j.kind != "path" or not j.path: continue
-            P = np.array(j.path["points"], float); P = np.vstack([P, P[:1]]) if j.path.get("closed") else P
-            self.paths[j.name] = self.plotter.add_mesh(pv.lines_from_points(P), color="#ff9500", line_width=5, name=f"path_{j.name}", pickable=False, reset_camera=False)
-            if j.a in self.actors and self.actors[j.a].GetUserMatrix(): self.paths[j.name].SetUserMatrix(self.actors[j.a].GetUserMatrix())
+            if j.kind in ("path", "curve") and j.path: todo.append((j.name, j.a, j.path["points"], j.path.get("closed")))
+            if j.kind == "curve" and j.path2: todo.append((j.name + " (B)", j.b, j.path2["points"], j.path2.get("closed")))
+        for f in self.project.scene.forces:
+            for k, c in enumerate(f.params.get("curves") or [] if f.kind == "contact" else []):
+                for m, p in enumerate(c["pieces"]): todo.append((f"{f.name} ({k + 1}.{m + 1})", c["part"], p, c["closed"] and len(c["pieces"]) == 1))
+        self._draw_springs()
+        for n, part, P, closed in todo:
+            P = np.array(P, float); P = np.vstack([P, P[:1]]) if closed else P; self.path_on[n] = part
+            self.paths[n] = self.plotter.add_mesh(pv.lines_from_points(P), color="#ff9500", line_width=5, name=f"path_{n}", pickable=False, reset_camera=False)
+            if part in self.actors and self.actors[part].GetUserMatrix(): self.paths[n].SetUserMatrix(self.actors[part].GetUserMatrix())
+
+    def _draw_springs(self):
+        """Coils of the springs that are to be shown. self.springs: name -> (force, mesh, L0)."""
+        for n in getattr(self, "springs", {}): self.plotter.remove_actor(f"spring_{n}")
+        self.springs = {}
+        for f in self.project.scene.forces:
+            p = f.params
+            if f.kind not in ("spring", "torsion") or p.get("display", {}) is None: continue
+            L = 0.05 if f.kind == "torsion" else float(np.linalg.norm(np.subtract(p["point_b"], p["point_a"]))); X = self._spring_points(f, L)
+            self.springs[f.name] = (f, pv.PolyData(X, coil.faces(len(X) // coil.SIDES)), L); self.plotter.add_mesh(self.springs[f.name][1], color="#c8ccd4", name=f"spring_{f.name}", pickable=False, reset_camera=False)
+
+    def _spring_points(self, f, L, P=None, turn=0.0):
+        """P: part -> 4x4 display matrix, None as drawn."""
+        p = f.params; D, n, d = coil.sizes(L, p.get("display")); at = lambda part, x, w=1.0: (P[part] @ np.append(x, w))[:3] if P and part in P else np.asarray(x, float)
+        if f.kind == "torsion": return coil.tube(coil.spiral(at(p["a"], p["point"]), at(p["a"], p["axis"], 0.0), D, n, turn), d)
+        return coil.tube(coil.helix(at(p["a"], p["point_a"]), at(p["b"], p["point_b"]), D, n), d)
+
+    def _move_springs(self, P):
+        for f, mesh, L in self.springs.values():
+            turn = 0.0
+            if f.kind == "torsion":                                    # angle of B against A about the axis
+                A, B = (P.get(f.params[k], np.eye(4))[:3, :3] for k in ("a", "b")); R = A.T @ B; u = np.array(f.params["axis"], float); u /= np.linalg.norm(u)
+                turn = math.atan2(0.5 * u @ [R[2, 1] - R[1, 2], R[0, 2] - R[2, 0], R[1, 0] - R[0, 1]], 0.5 * (np.trace(R) - 1))
+            mesh.points = self._spring_points(f, L, P, turn)
 
     def _refresh_tree(self):
         self.tree.clear()
@@ -382,7 +415,7 @@ class MainWindow(W.QMainWindow):
             if hit and self.pick_edge:                              # nearest edge of the clicked part, in the position drawn
                 m = self.actors[hit[0]].GetUserMatrix(); p = np.append(hit[3], 1.0)
                 if m is not None: p = np.linalg.solve(np.array([[m.GetElement(a, b) for b in range(4)] for a in range(4)]), p)
-                try: cb(edge_path(self.project.geom(hit[0]).shape, p[:3]), hit[0])
+                try: cb((outline if self.pick_edge == "outline" else edge_path)(self.project.geom(hit[0]).shape, p[:3]), hit[0])
                 except Exception as ex: cb(None, None); self.statusBar().showMessage(f"No usable edge: {ex}")
             elif hit: cb(hit[2], hit[0])
             else: cb(None, None)
@@ -403,7 +436,7 @@ class MainWindow(W.QMainWindow):
         def wrapped(info, part):
             cb(info, part)
         self.pick_cb = wrapped
-        self.statusBar().showMessage("Click next to an edge in the 3D view…" if edge else "Click a face in the 3D view (cylinder: its axis; plane: its centre and normal)…")
+        self.statusBar().showMessage("Click a flat face in the 3D view, near the outline wanted…" if edge == "outline" else "Click next to an edge in the 3D view…" if edge else "Click a face in the 3D view (cylinder: its axis; plane: its centre and normal)…")
 
     def _highlight(self, part, fid):
         self._clear_highlight()
@@ -479,7 +512,7 @@ class MainWindow(W.QMainWindow):
 
     def add_contact(self):
         sc = self.project.scene
-        dlg = ContactDialog(self, self._names(), next_name=self._next("Contact", sc.forces))
+        dlg = ContactDialog(self, self._names(), next_name=self._next("Contact", sc.forces), request_pick=self.request_pick)
         if dlg.exec(): sc.forces.append(dlg.result()); self._refresh_tree()
 
     def add_group(self):
@@ -610,8 +643,7 @@ class MainWindow(W.QMainWindow):
                 if not self._taken(c.name, d[1]): sc.couplings[k] = c; self._refresh_tree()
         elif d[0] == "force":
             k = next(i for i, f in enumerate(sc.forces) if f.name == d[1]); f = sc.forces[k]
-            dlg = {"spring": lambda: SpringDialog(self, self._names(), f, self.request_pick), "applied": lambda: ForceDialog(self, self._names(), f, results=offered(self.project.scene, MOTOR_JOINTS, LINEAR)),
-                   "contact": lambda: ContactDialog(self, self._names(), f), "gravity": lambda: GravityDialog(self, f, self.request_pick), "torsion": lambda: SpringDialog(self, self._names(), f, self.request_pick)}[f.kind]()
+            dlg = self._force_dialog(f)
             if dlg.exec(): sc.forces[k] = dlg.result(); self._event_names("force", d[1], sc.forces[k].name); self._refresh_tree()
         elif d[0] == "group":
             k = next(i for i, g in enumerate(sc.groups) if g.name == d[1]); dlg = GroupDialog(self, sc, sc.groups[k])
@@ -630,14 +662,47 @@ class MainWindow(W.QMainWindow):
             k = next(i for i, e in enumerate(sc.events) if e.name == d[1]); dlg = EventDialog(self, sc, sc.events[k])
             if dlg.exec(): sc.events[k] = dlg.result(); self._event_names("event", d[1], sc.events[k].name); self._refresh_tree()
 
+    def _force_dialog(self, f):
+        return {"spring": lambda: SpringDialog(self, self._names(), f, self.request_pick), "applied": lambda: ForceDialog(self, self._names(), f, results=offered(self.project.scene, MOTOR_JOINTS, LINEAR)),
+                "contact": lambda: ContactDialog(self, self._names(), f, request_pick=self.request_pick), "gravity": lambda: GravityDialog(self, f, self.request_pick), "torsion": lambda: SpringDialog(self, self._names(), f, self.request_pick)}[f.kind]()
     def _tree_menu(self, pos):
         it = self.tree.itemAt(pos)
         if not it or not it.data(0, QtCore.Qt.UserRole): return
-        m = W.QMenu(self); a_e = m.addAction("Edit…"); a_d = m.addAction("Delete")
-        d = it.data(0, QtCore.Qt.UserRole); a_d.setEnabled(d[0] != "part")
+        m = W.QMenu(self); m.setObjectName("tree_menu"); a_e = m.addAction("Edit…"); a_l = m.addAction("Add to library…"); a_d = m.addAction("Delete")
+        d = it.data(0, QtCore.Qt.UserRole); a_d.setEnabled(d[0] != "part"); a_l.setVisible(d[0] == "force" or d[0] == "joint" and any(j.name == d[1] and j.motor for j in self.project.scene.joints))
         r = m.exec(self.tree.viewport().mapToGlobal(pos))
         if r is a_e: self.edit_item(it)
         elif r is a_d: self.delete_item(d)
+        elif r is a_l: self.to_library(d)
+
+    def to_library(self, d):
+        """Saves the motor of a joint, or a force, spring, contact law, in the library."""
+        sc = self.project.scene; j = next((j for j in sc.joints if d == ("joint", j.name)), None); e = library.element(j.motor, j.kind) if j else library.element(next(f for f in sc.forces if f.name == d[1]))
+        q = W.QInputDialog(self); q.setObjectName("library_name"); q.setWindowTitle("Add to library"); q.setLabelText(f"Name for this element ({library.label(e)}):"); q.setTextValue(d[1])
+        while q.exec():
+            n = q.textValue()
+            try: library.save(n, e, replace=n == getattr(q, "again", None)); self.statusBar().showMessage(f"'{n.strip()}' saved in the library", 8000); return
+            except FileExistsError as ex: q.again = n; q.setLabelText(f"{ex}. Press OK again to replace it, or type another name:")
+            except (OSError, ValueError) as ex: q.setLabelText(f"Not saved: {ex}")
+
+    def open_library(self):
+        sc = self.project.scene; dlg = LibraryDialog(self, sc)
+        if not dlg.exec(): return
+        n, e, jn = dlg.choice
+        if e["type"] == "motor":
+            k = next(i for i, j in enumerate(sc.joints) if j.name == jn); j = copy.deepcopy(sc.joints[k]); j.motor = MotorDef(**copy.deepcopy(e["data"])); d = JointDialog(self, self._names(), j, self.request_pick)
+            if d.exec():
+                j = d.result()
+                if j.a == j.b: self._msg("A joint needs two different parts."); return
+                j.name = jn; sc.joints[k] = j; self._refresh_tree()
+            return
+        f, gone = library.place(e, sc, n if n not in {x.name for x in sc.forces} else self._next(n + " ", sc.forces)); d = self._force_dialog(f)
+        if gone and hasattr(d, "err"): d.err.setText("This study has no part " + ", ".join(f"'{x}'" for x in gone) + ". Choose the parts and points.")
+        if not d.exec(): return
+        f = d.result()
+        if self._taken(f.name, None): return
+        if f.kind == "gravity": sc.forces = [x for x in sc.forces if x.kind != "gravity"]
+        sc.forces.append(f); self._refresh_tree()
 
     def delete_item(self, d):
         sc = self.project.scene
@@ -702,8 +767,8 @@ class MainWindow(W.QMainWindow):
     def _show_poses(self, P):
         if self.worker is None: return                          # a late message; the results are already on screen
         for n, m in P.items(): self.actors[n].user_matrix = m
-        for j in self.project.scene.joints:
-            if j.name in self.paths and j.a in P: self.paths[j.name].user_matrix = P[j.a]
+        for n, p in self.path_on.items():
+            if p in P: self.paths[n].user_matrix = P[p]
         for n in [a for a in list(self.plotter.actors) if str(a).startswith("rvec_")]: self.plotter.remove_actor(n, render=False)
         self.plotter.render()
 
@@ -735,13 +800,14 @@ class MainWindow(W.QMainWindow):
         res = self.project.result if self.project else None
         if res is None: return
         k = int(min(max(k, 0), len(res.t) - 1)); self.frame = k
+        now = {}
         for p in self.project.scene.parts:
             i = res.body(p.name); A = quat_to_mat(res.q[k, i]); r0 = res.r[0, i]
             M = np.eye(4); M[:3, :3] = A; M[:3, 3] = res.r[k, i] - A @ r0
-            self.actors[p.name].user_matrix = M
-            for j in self.project.scene.joints:
-                if j.name in self.paths and j.a == p.name: self.paths[j.name].user_matrix = M
-        self.time_lbl.setText(f"t = {res.t[k]:.3f} s")
+            self.actors[p.name].user_matrix = M; now[p.name] = M
+            for n, on in self.path_on.items():
+                if on == p.name: self.paths[n].user_matrix = M
+        self._move_springs(now); self.time_lbl.setText(f"t = {res.t[k]:.3f} s")
         if self.slider.value() != k:
             self.slider.blockSignals(True); self.slider.setValue(k); self.slider.blockSignals(False)
         self._draw_vectors(); self._move_cursor()

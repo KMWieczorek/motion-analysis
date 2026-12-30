@@ -560,7 +560,7 @@ class Model:
         """self.flex = dict(kt, ct, kr, cr, ft, fr) makes the joints added next flexible; motors stay rigid. The values are numbers, or lists for the
         directions f, g and axis of the joint (world X, Y, Z for a joint without an axis). ft, fr: preload force and torque on part B."""
         self.joints.append(jt)
-        if self.flex and jt.kind not in ("gear", "rack", "coupler"):
+        if self.flex and jt.kind not in ("gear", "rack", "coupler", "curve"):
             soft = [c for c in jt.constraints if c is not jt.driver and not isinstance(c, Coupler)]
             S = self._state0(); x = self.flex; A = S.A[jt.i]; E = np.array([jt.f_i, jt.g_i, jt.axis_i]) if jt.axis_i is not None else A.T      # rows: directions on body i
             if any(np.ndim(x.get(k, 0)) for k in ("kt", "ct", "ft")):
@@ -727,6 +727,16 @@ class Model:
             cs.append(Dot1(bi.index, bi.local_vec(np.asarray(up, float) / np.linalg.norm(up)), bj.index, bj.local_vec(side / n)))
         drv = PathDriver(x, motor) if motor is not None else None
         return self._add_joint(Joint(name, "path", bi.index, bj.index, cs + ([drv] if drv else []), bi.local_point(point), bj.local_point(point), None, drv, coord=x))
+
+    def add_curves(self, name, bi, bj, p1, p2, closed1=False, closed2=False):
+        """Curves through p1 on i and p2 on j (world, start pose, in parallel planes) always touch."""
+        from .curves import CurveTouch, common_plane
+        from .path import Path
+        N = common_plane(p1, p2, name)
+        try: c = CurveTouch(Path([bi.local_point(p) for p in p1], closed1), Path([bj.local_point(p) for p in p2], closed2), bi.index, bj.index, bi.local_vec(N), bi.A.T @ bj.A, bi.A.T @ (bj.r - bi.r))
+        except ValueError as ex: raise ValueError(f"joint '{name}': {ex}") from None
+        for x in c.params: self._coord(x)
+        P = bj.r + bj.A @ c.c2.at(c.u0)[0]; return self._add_joint(Joint(name, "curve", bi.index, bj.index, [c], bi.local_point(P), bj.local_point(P)))
 
     def add_screw(self, name, bi, bj, point, axis, lead, motor=None):
         """lead: advance of j along the axis per turn (m), positive = right-hand thread. motor drives the rotation."""
@@ -1141,7 +1151,7 @@ class Result:
         for fr in self.frames:
             if fr.joint_mean is not None:                         # averaged step by step, so that turning during an output step does no harm
                 x = fr.joint_mean.get(joint.name, np.zeros(12)); x = x[6:] if frame == "joint" and joint.axis_i is not None else x[:6]
-                Fs.append(x[:3]); Ms.append(np.zeros(3) if joint.kind in ("gear", "rack") else x[3:]); continue
+                Fs.append(x[:3]); Ms.append(np.zeros(3) if joint.kind in ("gear", "rack", "curve") else x[3:]); continue
             Ft = np.zeros(3); Tt = np.zeros(3)
             soft = dict(zip(map(id, joint.flex.cs), joint.flex.lam(fr.S, fr.t))) if joint.flex else {}
             for c in joint.constraints:
@@ -1157,7 +1167,7 @@ class Result:
             P = fr.S.r[joint.j] + fr.S.A[joint.j] @ joint.s_j      # joint point as carried by body j
             Tp = Tt + np.cross(fr.S.r[joint.j] - P, Ft)
             if fr.mean is None and joint.name in fr.friction: _, x, y = fr.friction[joint.name]; Ft = Ft + x; Tp = Tp + y
-            if joint.kind in ("gear", "rack"): Tp = np.zeros(3)        # the force acts at the pitch point
+            if joint.kind in ("gear", "rack", "curve"): Tp = np.zeros(3)        # the force acts at the pitch point or contact point
             if frame == "joint":
                 A = fr.S.A[joint.i]
                 E = np.array([A @ joint.f_i, A @ joint.g_i, A @ joint.axis_i]) if joint.axis_i is not None else np.eye(3)

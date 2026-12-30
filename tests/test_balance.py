@@ -49,6 +49,22 @@ def on_path(m=None, **k):
 
 
 ROT = dict(part="b", point=[.35, .01, 0], direction=[.6, 0, .8], magnitude=dict(kind="harmonic", amplitude=4.0, freq_hz=3.0))
+def ring(R, c, z=0.0): t = np.linspace(0, 2 * math.pi, 91)[:-1]; return np.array([c[0] + R * np.cos(t), c[1] + R * np.sin(t), 0 * t + z]).T.tolist()
+
+
+def curves():
+    """Cam on a swinging arm drives a roller on a slide of the same arm; the curves lie in different planes."""
+    y = math.sqrt(.07**2 - .01**2); sc = Scene(); sc.parts = [part("a", (.1, .02, .03)), part("cam", (.2, 0, 0), .8), part("f", (.2, y, .02), .4)]; sc.forces = [copy.deepcopy(G)]
+    sc.joints = [J("j1", "revolute", GROUND, "a", (0, 0, 0), (1, 0, .2)), J("m", "revolute", "a", "cam", (.2, 0, 0), motor=MotorDef("constant", dict(speed=9.0))), J("s", "prismatic", "a", "f", (.2, y, .02), (0, 1, 0)),
+                 J("k", "curve", "cam", "f", (0, 0, 0), path=dict(points=ring(.05, (.21, 0)), closed=True), path2=dict(points=ring(.02, (.2, y), .02), closed=True))]; return sc
+
+
+def disc(model):
+    """Spinning disc dropped on a line of a moving slide."""
+    sc = Scene(); sc.parts = [part("s", (0, -.05, 0)), part("d", (0, .0502, .01), .8)]; sc.forces = [copy.deepcopy(G)]; sc.parts[1].initial_angular_velocity = [0, 0, 6.0]; sc.joints = [J("x", "prismatic", GROUND, "s", (0, 0, 0), (1, 0, 0)), J("p", "planar", GROUND, "d", (0, .05, 0))]
+    p = dict(model=model, mu_s=.3, mu_d=.2, curves=[dict(part="s", pieces=[[[-.4, 0, 0], [.4, 0, 0]]], closed=False), dict(part="d", pieces=[ring(.05, (0, .0502), .01)], closed=True)]); p.update(dict(e=.2) if model == "rigid" else dict(k=1e8, exp=1.5, cmax=300., dmax=1e-5)); sc.forces.append(F("c", "contact", **p)); return sc
+
+
 def servo():
     """Motor on the second joint: its acceleration ramps up, then jumps to another value between two output steps."""
     sc = with_(1, motor=MotorDef("constant", dict(speed=1.0))); acc = lambda n, at, v, T: EventDef(n, dict(kind="time", at=at), dict(on="motor", target=sc.joints[1].name, op="accelerate", value=v, duration=T, profile="Cubic"))
@@ -72,9 +88,10 @@ CASES = {
     "bushing per direction": lambda: with_(1, bushing=dict(kt=[1e5, 2e5, 4e4], ct=[50., 80., 100.], kr=[300., 200., 0.], cr=[.5, .4, .1], ft=[3., 0, -2.], fr=[.1, .2, 0])), "bushing": lambda: with_(1, bushing=dict(kt=1e5, ct=100., kr=300., cr=.5)), "redundant joints": lambda: arm(joints=[J("j3", "revolute", GROUND, "a", (0, 0, .1), (0, 0, 1))]),
     "rigid group": lambda: arm(parts=[part("c", (.4, .1, 0))], groups=[GroupDef("Q", ["b", "c"])]), "event": lambda: arm(forces=[F("f", "applied", **ROT)], events=[EventDef("e", dict(kind="time", at=.103), dict(on="force", target="f", op="off")), EventDef("d", dict(kind="time", at=.15), dict(on="joint", target="j2", op="off"))]),
     "acceleration servo": servo,
+    "touching curves": curves, "curve contact, rigid": lambda: disc("rigid"), "curve contact, elastic": lambda: disc("elastic"),
     "rigid contact": lambda: drop("rigid"), "elastic contact": lambda: drop("elastic"), "contact groups": lambda: drop("rigid", True),
 }
-NOT_RIGID = {"bushing", "bushing per direction", "elastic contact"}; ALREADY = {"rigid contact", "contact groups", "joint limits"}
+NOT_RIGID = {"curve contact, elastic", "bushing", "bushing per direction", "elastic contact"}; ALREADY = {"curve contact, rigid", "rigid contact", "contact groups", "joint limits"}
 
 
 def check_file(path, tol):
@@ -104,7 +121,7 @@ def test_loads_explain_the_motion(name, mode, tmp_path):
         if l["source"] in r.joint_names and next((j.b for j in s.joints if j.name == l["source"]), None) == l["part"]: assert np.allclose(l["force"], r.joint_force[:, r.joint_names.index(l["source"])], atol=1e-6 * (1 + np.abs(l["force"]).max()))
     for p in s.parts:                                                               # and the accelerations must add up to the speeds
         i = r.body(p.name); a, v = r.a[:, i], r.v[:, i]
-        if p.fixed or r.impacts or name in ("event", "elastic contact", "joint friction"): continue
+        if p.fixed or r.impacts or name in ("event", "elastic contact", "curve contact, elastic", "joint friction"): continue
         assert np.allclose(v[-1] - v[0], np.trapezoid(a, r.t, axis=0), atol=0.02 * (np.abs(v).max() + .01)), p.name
 
 

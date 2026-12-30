@@ -70,6 +70,35 @@ def edge_path(shape, point, step_mm=0.5, corner_deg=2.0):
     return pts * MM, closed
 
 
+def outline(shape, point, step_mm=0.5, corner_deg=2.0):
+    """Outline of the flat face next to a world point (m): the closed line of edges nearest to the point, as smooth pieces that follow each other,
+    split at the corners. Returns (list of point arrays in m, closed)."""
+    import cadquery as cq
+    P = cq.Vector(*(np.asarray(point, float) / MM)); v = cq.Vertex.makeVertex(*P.toTuple()); flat = [f for f in shape.Faces() if f.geomType() == "PLANE"]
+    if not flat: raise ValueError("this part has no flat face")
+    wire = min(min(flat, key=lambda f: f.distance(v)).Wires(), key=lambda w: w.distance(v)); E = []
+    for e in wire.Edges():
+        L = e.Length()
+        if L < 1e-6: continue
+        E.append(np.array([q.toTuple() for q in e.positions(np.linspace(0, 1, int(np.clip(L / step_mm, 24, 400)) + 1))]))
+    chain, rest = [E.pop(0)], E                                       # put the edges in order, all in the same direction
+    while rest:
+        end = chain[-1][-1]; k = min(range(len(rest)), key=lambda n: min(np.linalg.norm(rest[n][0] - end), np.linalg.norm(rest[n][-1] - end))); q = rest.pop(k)
+        if np.linalg.norm(q[-1] - end) < np.linalg.norm(q[0] - end): q = q[::-1]
+        if np.linalg.norm(q[0] - end) > 1e-2: raise ValueError("the edges of this face do not form one closed line")
+        chain.append(q)
+    c = np.cos(np.radians(corner_deg)); unit = lambda x: x / np.linalg.norm(x)
+    def smooth(a, b):                                                 # directions at the ends from three points (second order)
+        ta, tb = unit(3 * a[-1] - 4 * a[-2] + a[-3]), unit(-3 * b[0] + 4 * b[1] - b[2]); return ta @ tb > c
+    out = [chain[0]]
+    for q in chain[1:]:
+        if smooth(out[-1], q): out[-1] = np.vstack([out[-1], q[1:]])
+        else: out.append(q)
+    if len(out) > 1 and smooth(out[-1], out[0]): out[0] = np.vstack([out.pop(), out[0][1:]])
+    if len(out) == 1 and not smooth(out[0], out[0]): m = len(out[0]) // 2; out = [out[0][:m + 1], out[0][m:]]      # one corner only: two pieces, so that the corner stays
+    return [q * MM for q in out], len(out) == 1
+
+
 def _face_info(face) -> FaceInfo:
     surf = BRepAdaptor_Surface(face.wrapped)
     c = np.array(face.Center().toTuple()) * MM

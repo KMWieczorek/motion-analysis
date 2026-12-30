@@ -265,6 +265,7 @@ class RigidStepper:
     def contacts(self, S):
         out = []
         for pairs, law in self.laws:
+            if "curves" in law: i, j = pairs[0]; out += [Point(i, j, p, n, g, law) for p, n, g in law["curves"].near(S) if g < MARGIN]; continue
             for i, j in pairs: out += find(self.shapes[i], S.r[i], S.A[i], self.shapes[j], S.r[j], S.A[j], i, j, law)
         for l in self.limits: out += l.points(self.M, S)
         return out

@@ -14,7 +14,7 @@ from .expressions import Expression
 
 GROUND = "ground"
 JOINT_KINDS = ("revolute", "prismatic", "cylindrical", "spherical", "fixed", "universal", "screw", "planar",
-               "inplane", "inline", "parallel", "perpendicular", "angle", "distance", "path")
+               "inplane", "inline", "parallel", "perpendicular", "angle", "distance", "path", "curve")
 MOTOR_JOINTS = ("revolute", "prismatic", "cylindrical", "screw", "path")          # rotation, except LINEAR
 LINEAR = ("prismatic", "path")
 COUPLING_KINDS = ("gear", "rack", "ratio", "cam")
@@ -106,6 +106,7 @@ class JointDef:
     bushing: dict | None = None         # kt, ct, kr, cr, ft, fr: flexible joint, see Model._add_joint
     friction: dict | None = None        # mu and the dimensions in friction.FIELDS (m)
     point2: list | None = None          # distance: point on part B
+    path2: dict | None = None           # curve joints: curve on part B; path is the curve on part A. The curves always touch
     path: dict | None = None            # points [[x, y, z], ...] on part A (world, start pose), closed, follow, up (direction or None)
     limits: dict | None = None          # turn: [lo, hi] (rad), slide: [lo, hi] (m), from the start pose, None = open; e: bounce. See LIMITS
 
@@ -135,6 +136,7 @@ class ForceDef:
     params: dict = field(default_factory=dict)
     # gravity: g=[gx,gy,gz]
     # spring: a, point_a, b, point_b (world at t0), k, c, free_length (None -> initial length), k_exp, c_exp
+    # spring, torsion: display = {coil_d, coils, wire_d} (m) for the 3D view only, or None = not drawn, see coil.py
     # torsion: a, b, point, axis (fixed on a), k (N m/rad^k_exp), c, free_angle (rad, turned from the start pose), k_exp, c_exp
     # applied: part, point, direction, magnitude (number or dict, see force_function), torque(bool), frame ('world', 'body', 'part': frame_part);
     #          reaction, reaction_point: part (or ground) that gets the opposite load. A force then acts along the line between the two points

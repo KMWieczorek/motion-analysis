@@ -90,12 +90,12 @@ Status: automatic handling, the warning, mate primitives and bushings (single jo
 | Linear spring: constant, exponent, free length, force between two points, optional damper | R | `HIDD_DVE_SIM_SPRINGS` | **Built** |
 | Torsional spring: constant, exponent, free angle, second part optional (ground) | R | same, `t_creating_torsional_springs_dampers` | **Built** (full turns counted) |
 | Linear and torsional damper: constant, exponent | R | `HIDD_DVE_SIM_DAMPERS` | **Partly**: exponents 1 to 4; negative ones are refused because the force at standstill would be infinite |
-| Spring display (coil diameter, coils, wire diameter) | R+ | UI only | **Not built** |
+| Spring display (coil diameter, coils, wire diameter) | R+ | UI only | **Built**: coils follow the parts during the animation; torsional springs as a flat spiral; starting sizes follow from the length (own choice) |
 | Initial velocity (linear and angular) | R | `c_displace_velocity_accel_plots` | **Built** |
 | Function Builder; expressions of time, cycle angle and results; supported functions (ABS, SIN, COS, ATAN2, BISTOP, IMPACT, IF, MAX, MIN, MOD, CHEBY, FORCOS, FORSIN, HAVSIN, ...; list read only up to MOD, remainder unread) | R | `c_Supported_Functions_SWMotion`, `r_expressions_functions_forces_motions` | **Partly**: all functions of the list, time and cycle angle for motors and forces; results (angle, travel, position, speed, distance) in force expressions only. Accelerations and reaction forces cannot be used in an expression |
 | Interpolation of data profiles: Akima spline, cubic spline, linear | R | `c_interpolation_method_comparison` | **Built** |
 | Cycle settings (cycle rate or cycle time) for cycle-angle profiles | R | `HIDD_MOTION_STUDY_PROPERTIES` | **Built** |
-| Element reuse across studies | R+ | `c_motion_element_reuse` | **Not built** |
+| Element reuse across studies | R+ | `c_motion_element_reuse` | **Built**: "Library": motors, springs, forces, gravity and contact laws as files in `~/.motion-analysis/library`; missing parts are reported and chosen again |
 
 Built: motor and force profiles constant, oscillating / harmonic, distance, step, segments, data points, expression; motor values as displacement, velocity or
 acceleration; segments and data against time or cycle angle. Segment shapes: `r_segment_type_function_defs` (its "Cycloidal" has the same formula as Quarter-Cosine; a true
@@ -117,7 +117,7 @@ Built: rigid contact without penetration (standard) and the elastic law of the h
 | Impact model: Fn = k g^e + STEP(g, 0, 0, dmax, cmax) dg/dt (stiffness, exponent, max damping, penetration) | R | `HIDD_DVE_SIM_3DCONTACT` | **Built** (elastic contact) |
 | Restitution coefficient input | R | same (how it maps to the impact parameters is not stated, **?**) | **Built** (rigid contact) |
 | Coulomb friction with smooth transition: 4 parameters (static coeff and velocity, dynamic coeff and velocity). Default dry steel on dry steel: dynamic 0.25 at 10.16 mm/s, static 0.30 at 0.1 mm/s | R | `c_friction_overview_motion` | **Built** (elastic contact; rigid contact truly sticks) |
-| Curve-to-curve contact, 2D, intermittent (separates and rejoins) or continual (constraint, for cams) | R+ | `c_curve_curve_*` | **Not built** (a cam by lift profile, or solid contact, can stand in) |
+| Curve-to-curve contact, 2D, intermittent (separates and rejoins) or continual (constraint, for cams) | R+ | `c_curve_curve_*` | **Built**: "always touch" is the joint type "curve" (no friction, says when the curves would lift off); intermittent is a contact of two curves, rigid or elastic, with friction and corners |
 | Contact force results | R | results list | **Built** |
 
 ## 7. Solver and settings (`c_integration_methods_analysis`, `HIDD_MOTION_STUDY_CM_ADV_OPTS`, `HIDD_MOTION_STUDY_PROPERTIES`)

@@ -139,6 +139,11 @@ class NativeEngine(Engine):
                 M.flex = None
                 if not j.path or not j.path.get("points"): raise ValueError(f"joint '{j.name}' has no path")
                 jt = M.add_path(j.name, a, b, j.point, j.path["points"], j.path.get("closed", False), j.path.get("follow", False), j.path.get("up"), mo)
+            elif j.kind == "curve":
+                if j.bushing: raise ValueError(f"joint '{j.name}': touching curves cannot be a bushing")
+                M.flex = None
+                if not (j.path and j.path2): raise ValueError(f"joint '{j.name}' needs a curve on each part")
+                jt = M.add_curves(j.name, a, b, j.path["points"], j.path2["points"], j.path.get("closed", False), j.path2.get("closed", False))
             else: jt = M.add_primitive(j.name, j.kind, a, b, j.point, j.axis, j.axis2)
             self.joint_map[j.name] = jt
         M.flex = None
@@ -190,6 +195,15 @@ class NativeEngine(Engine):
                 M.add_force(AppliedForce(b.index, p["direction"], fn, b.local_point(p["point"]), fr, p.get("torque", False), re)).refs = ex is not None
             elif f.kind == "contact":
                 from .contact import ContactForce, CollisionShape
+                if p.get("curves"):
+                    from .curves import CurveForce, CurvePair
+                    ca, cb = p["curves"]; ba, bb = body(ca["part"]), body(cb["part"])
+                    if ba is bb: raise ValueError(f"contact '{f.name}': the two curves are on the same part")
+                    if ba.fixed and bb.fixed: raise ValueError(f"contact '{f.name}' has no pair with a moving part")
+                    cp = CurvePair(f.name, ca, cb, ba, bb, ca["pieces"], cb["pieces"])
+                    if p.get("model", "elastic") == "rigid": self.rigid.append(([(ba.index, bb.index)], dict(e=p.get("e", 0.0), mu_s=p.get("mu_s", 0.0), mu_d=p.get("mu_d", 0.0), v_slide=p.get("v_slide", 1e-3), v_impact=p.get("v_impact", 0.01), curves=cp)))
+                    else: cf = CurveForce(cp, k=p.get("k", 1e6), exp=p.get("exp", 1.5), cmax=p.get("cmax", 50.0), dmax=p.get("dmax", 1e-4), mu_s=p.get("mu_s", 0.3), mu_d=p.get("mu_d", 0.25), v_s=p.get("v_s", 1e-4), v_d=p.get("v_d", 1e-2)); M.add_force(cf); self.contacts.append(cf)
+                    continue
                 names = p.get("parts")
                 ga, gb = p.get("group_a"), p.get("group_b")
                 if ga is None: ga = gb = names
@@ -284,7 +298,7 @@ class NativeEngine(Engine):
         pts = np.zeros_like(F); motion = {}
         for k, name in enumerate(jn):
             jt = self.joint_map[name]
-            if jt.kind in ("gear", "rack"): pts[:, k] = [jt.constraints[0].point(f.S) for f in res.frames]
+            if jt.kind in ("gear", "rack", "curve"): pts[:, k] = [jt.constraints[0].point(f.S) for f in res.frames]
             else: pts[:, k] = res.position(jt.j, jt.s_j)
             F[:, k], Mo[:, k] = res.joint_reaction(jt)
             Fl[:, k], Ml[:, k] = res.joint_reaction(jt, "joint") if jt.axis_i is not None else (F[:, k], Mo[:, k])
@@ -296,6 +310,13 @@ class NativeEngine(Engine):
                     if cs: notes.append(f"motor on '{name}': the speed jumps at t = " + ", ".join(f"{c:.4g}" for c in cs[:6]) + " s. The force there would be infinite; it is missing from the results.")
         for j in scene.joints:
             jt = self.joint_map[j.name]
+            if jt.kind == "curve":
+                c = jt.constraints[0]; k = jn.index(j.name); n = [c.pull(f.S, F[m, k]) for m, f in enumerate(res.frames)]; top = max(np.abs(n), default=0.0); bad = [m for m, x in enumerate(n) if x < -1e-6 * top - 1e-9]; tm = lambda m: f"{res.frames[m].t:.4g} s"
+                if bad: notes.append(f"'{j.name}': from about t = {tm(bad[0])} on the curves pull at each other (largest pull {-min(n):.4g} N). Real parts would lift off; use a contact between curves instead, or a stronger spring.")
+                cut = [m for m, f in enumerate(res.frames) if c.geom(f.S)[2]["bend"] * c.side <= 0]
+                if cut: notes.append(f"'{j.name}': at about t = {tm(cut[0])} the curves cut into each other beside the contact point; their curvatures do not fit there.")
+                for m, f in enumerate(res.frames):
+                    if any(not x.closed and not -1e-9 <= z <= x.L + 1e-9 for x, z in zip((c.c1, c.c2), c.geom(f.S)[:2])): notes.append(f"'{j.name}': the contact point leaves the end of a curve at about t = {tm(m)}; from there the curve goes on straight."); break
             if jt.kind == "path" and not jt.coord.path.closed:
                 x = motion[j.name][0] if isinstance(motion[j.name], tuple) else motion[j.name]; s = x + jt.coord.s0; bad = np.nonzero((s < -1e-9) | (s > jt.coord.path.L + 1e-9))[0]
                 if len(bad): notes.append(f"'{j.name}' leaves the end of its path at about t = {res.frames[bad[0]].t:.4g} s; from there the path goes on straight.")
