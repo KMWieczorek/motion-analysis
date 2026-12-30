@@ -42,7 +42,7 @@ def main():
     def tors(d):
         choose(d.type, "Torsional"); check(d.ax.isVisible() and d.th.isVisible() and not d.pb.isVisible() and not d.l0.isVisible(), "torsional: axis and free angle, no second point")
         d.name.setText("coil"); choose(d.b, "crank"); vec(d.ax, (0, 0, 1)); choose(d.ke, "-1"); type_into(d.k, "0.05"); ok(d); check(d.isVisible() and "infinite" in d.err.text(), f"exponent -1 refused when relaxed as drawn: {d.err.text()}")
-        choose(d.ke, "2"); check("deg^2" in d.k.suffix(), f"unit follows the exponent:{d.k.suffix()}"); choose(d.ke, "1"); type_into(d.th, "90"); snap(d, "e_torsion"); ok(d)
+        choose(d.ke, "2"); check("deg^2" in d.k.suffix(), f"unit follows the exponent:{d.k.suffix()}"); choose(d.ke, "1"); type_into(d.th, "90"); choose(d.ce, "-2"); check("(deg/s)^-2" in d.c.suffix(), f"negative damper exponent offered:{d.c.suffix()}"); choose(d.ce, "1"); snap(d, "e_torsion"); ok(d)
     run_dialog(tors, lambda: tool(win, "act_add_spring")); p = sc.forces[-1].params; check(sc.forces[-1].kind == "torsion" and abs(p["k"] - 0.05 * 180 / math.pi) < 1e-9 and abs(p["free_angle"] - math.pi / 2) < 1e-6, "spring in SI units")
     q = SpringDialog(win, win._names(), sc.forces[-1]).result().params; check(all(np.allclose(q[k], p[k]) if not isinstance(p[k], (str, dict)) else q[k] == p[k] for k in p), "spring kept on reopening")
 

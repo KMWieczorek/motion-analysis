@@ -393,6 +393,16 @@ class Gravity(Force):
             F[b.index] += b.mass * self.g
 
 
+V_LOW, W_LOW = 1e-3, math.pi / 180          # m/s, rad/s: slowest speed at which a damper with a negative exponent follows its formula
+
+
+def damping(c, v, e, low):
+    """c |v|^e with the sign of v. For e < 0 this grows without limit towards standstill; below the speed `low` it is held and falls smoothly to 0."""
+    x = abs(v)
+    if e < 0 and x < low: x /= low; return math.copysign(c * low ** e * x * (1.5 - 0.5 * x * x), v)
+    return c * np.sign(v) * x ** e
+
+
 class SpringDamper(Force):
     """Linear spring-damper between a point on body i and a point on body j.
     Force on j along the line: -(k (L - L0)^e sign + c Ldot^e sign)... exponent 1 gives the usual law."""
@@ -413,12 +423,16 @@ class SpringDamper(Force):
         Ld = (vj - vi) @ n
         x = L - self.L0
         fs = self.k * np.sign(x) * abs(x) ** self.ke
-        fd = self.c * np.sign(Ld) * abs(Ld) ** self.ce
+        fd = damping(self.c, Ld, self.ce, V_LOW)
         f = -(fs + fd) * n                       # force on j
         F[self.j] += f; T[self.j] += cross(b, f)
         F[self.i] -= f; T[self.i] -= cross(a, f)
 
     def ends(self): return [(self.i, self.si), (self.j, self.sj)]
+
+    def rate(self, S):
+        a, b = S.A[self.i] @ self.si, S.A[self.j] @ self.sj; d = S.r[self.j] + b - S.r[self.i] - a
+        return float((S.v[self.j] + cross(S.w[self.j], b) - S.v[self.i] - cross(S.w[self.i], a)) @ d / max(np.linalg.norm(d), 1e-12))
 
 
 class Compiled:
@@ -489,10 +503,11 @@ class TorsionalSpringDamper(Force):
 
     def apply(self, S, t, F, T, model):
         a = self.x.value(S) - self.th0; w = self.x.rate(S)
-        tq = -(self.k * np.sign(a) * abs(a) ** self.ke + self.c * np.sign(w) * abs(w) ** self.ce) * (S.A[self.i] @ self.x.h)
+        tq = -(self.k * np.sign(a) * abs(a) ** self.ke + damping(self.c, w, self.ce, W_LOW)) * (S.A[self.i] @ self.x.h)
         T[self.j] += tq; T[self.i] -= tq
 
     def ends(self): return [(self.i, self.si), (self.j, self.sj)]
+    def rate(self, S): return self.x.rate(S)
 
 
 class AppliedForce(Force):

@@ -54,8 +54,27 @@ def test_nonlinear_linear_spring_and_exponents_that_cannot_work():
     f.update(k_exp=-1.0); assert NativeEngine().run(sc, 0.001, 0.001).a[0, r.body("m"), 0] == pytest.approx(500 / 0.05)
     f.update(free_length=None)
     with pytest.raises(ValueError, match="infinite force where it is relaxed"): NativeEngine().run(sc, 0.01, 0.01)
-    f.update(k_exp=1.0, c_exp=-1.0)
-    with pytest.raises(ValueError, match="standstill"): NativeEngine().run(sc, 0.01, 0.01)
+    f.update(k_exp=1.0, c_exp=0.0)
+    with pytest.raises(ValueError, match="cannot be 0"): NativeEngine().run(sc, 0.01, 0.01)
+
+
+@pytest.mark.parametrize("n", [-1, -2, -3, -4])
+def test_damper_with_a_negative_exponent(n):
+    """m dv/dt = -c v^n: v^(1-n) = v0^(1-n) - (1-n) c t / m, standstill at 1 s, where the part stays. The same for a disc, in rad."""
+    p = 1 - n; v0 = 0.5; c = v0**p / p; sc = Scene(); sc.parts = [part("m", m=1.0, initial_velocity=[v0, 0, 0]), part("d", com=(0, 1, 0), I=1.0, initial_angular_velocity=[0, 0, -v0])]; sc.joints = [hinge(pt=(0, 1, 0))]
+    sc.forces = [ForceDef("s", "spring", dict(a=GROUND, b="m", point_a=[-1, 0, 0], point_b=[0, 0, 0], k=0.0, c=c, c_exp=float(n))), ForceDef("t", "torsion", dict(a=GROUND, b="d", point=[0, 1, 0], axis=[0, 0, 1], k=0.0, c=c, c_exp=float(n)))]
+    r = run(sc, 1.2, 0.02); v = v0 * np.clip(1 - r.t, 0, None)**(1 / p); far = r.t < 0.97
+    for q in (r.v[:, r.body("m"), 0], -r.w[:, r.body("d"), 2]): assert np.allclose(q[far], v[far], atol=2e-5) and np.abs(q[r.t > 1.05]).max() < 1e-6
+    assert any("standstill" in x and "s, t" in x for x in r.notes); assert not run(sc, 0.5, 0.02).notes
+
+
+@pytest.mark.parametrize("rigid", [False, True])
+def test_damper_with_exponent_minus_one_takes_constant_power(rigid):
+    """F v = c: the kinetic energy falls evenly. Too stiff a damper is refused with rigid contact."""
+    sc = Scene(); sc.parts = [part("m", m=1.0, initial_velocity=[1, 0, 0])]; f = dict(a=GROUND, b="m", point_a=[-1, 0, 0], point_b=[0, 0, 0], k=0.0, c=1e-3, c_exp=-1.0); sc.forces = [ForceDef("s", "spring", f)]
+    r = run(sc, 0.2, 0.01, rigid); assert np.allclose(r.v[:, r.body("m"), 0], np.sqrt(1 - 2e-3 * r.t), atol=1e-8); f.update(c=1.0)
+    if rigid:
+        with pytest.raises(ValueError, match="too stiff near standstill"): NativeEngine().run(sc, 0.2, 0.01)
 
 
 # ---------------------------------------------------------------- action and reaction

@@ -898,7 +898,7 @@ class SpringDialog(W.QDialog):
         self.type = W.QComboBox(); self.type.setObjectName("spring_type"); self.type.addItems(["Linear", "Torsional"])
         self.a = W.QComboBox(); self.a.addItems([GROUND] + part_names); self.b = W.QComboBox(); self.b.addItems([GROUND] + part_names)
         self.pa = Vec3(name="pa", suffix=" mm"); self.pb = Vec3(name="pb", suffix=" mm"); self.ax = Vec3((0, 0, 1), name="spring_axis")
-        self.k = _spin(0, 1e12, 100.0, 6); self.c = _spin(0, 1e12, 0.0, 6); self.ke = W.QComboBox(); self.ke.addItems([str(n) for n in (1, 2, 3, 4, -1, -2, -3, -4)]); self.ce = W.QComboBox(); self.ce.addItems(["1", "2", "3", "4"])
+        self.k = _spin(0, 1e12, 100.0, 6); self.c = _spin(0, 1e12, 0.0, 6); self.ke = W.QComboBox(); self.ke.addItems([str(n) for n in (1, 2, 3, 4, -1, -2, -3, -4)]); self.ce = W.QComboBox(); self.ce.addItems([str(n) for n in (1, 2, 3, 4, -1, -2, -3, -4)])
         for w, n in ((self.k, "k"), (self.c, "c"), (self.ke, "k_exp"), (self.ce, "c_exp")): w.setObjectName("spring_" + n)
         self.l0 = _spin(0, 1e9, 0.0, 4, " mm"); self.auto = W.QCheckBox("Free length = current distance"); self.auto.setChecked(True); self.th = _spin(-1e6, 1e6, 0.0, 4, " deg"); self.th.setObjectName("spring_free_angle")
         self.pick_a = W.QPushButton("Pick point A on a face…"); self.pick_a.clicked.connect(lambda: self._pick(self.pa)); self.pick_b = W.QPushButton("Pick point B on a face…"); self.pick_b.clicked.connect(lambda: self._pick(self.pb))

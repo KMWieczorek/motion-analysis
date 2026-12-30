@@ -9,7 +9,7 @@ import math
 
 import numpy as np
 
-from .core import Model, Gravity, SpringDamper, TorsionalSpringDamper, RotCoord, AppliedForce, perpendicular_pair, quat_to_mat, quat_from_mat
+from .core import V_LOW, W_LOW, Model, Gravity, SpringDamper, TorsionalSpringDamper, RotCoord, AppliedForce, perpendicular_pair, quat_to_mat, quat_from_mat
 from .loads import part_loads, unbalanced
 from .rigid import JointLimit, simulate_rigid
 from .groups import expand, merge
@@ -99,7 +99,7 @@ class Engine(ABC):
 def exponents(f, x0):
     """Checks the exponents of a spring; x0 = stretch or twist at the start."""
     p = f.params; ke, ce = p.get("k_exp", 1.0), p.get("c_exp", 1.0)
-    if ce <= 0: raise ValueError(f"'{f.name}': a damper with exponent {ce:g} would have an infinite force at standstill")
+    if ce == 0: raise ValueError(f"'{f.name}': the exponent of a damper cannot be 0")
     if ke == 0 or (ke < 0 and p.get("k", 0.0) and abs(x0) < 1e-9): raise ValueError(f"'{f.name}': a spring with exponent {ke:g} has an infinite force where it is relaxed; choose another free length or angle")
 
 
@@ -291,19 +291,20 @@ class NativeEngine(Engine):
             if any(isinstance(j.driver, Follower) for j in M.joints): raise ValueError("a motor that follows results does not work with rigid contact or joint limits; use elastic contact")
             if self.contacts: raise ValueError("use either rigid or elastic contact in one study, not both" if self.rigid else "joint limits are rigid stops and need rigid contact, not elastic contact")
             if flex: raise ValueError("bushings need elastic contact: rigid contact works with rigid joints only" if self.rigid else "joint limits are rigid stops and do not work together with bushings")
-            h = 2.5e-4 * SUBSTEP[acc]
+            h = 2.5e-4 * SUBSTEP[acc]; steep = lambda f, low: f.c if f.ce >= 0 else 1.5 * f.c * low ** (f.ce - 1)          # largest slope of a damper
             for f in M.forces:                  # short enough for the stiffest spring or damper
                 if isinstance(f, SpringDamper):
                     m = 0.1 * min(M.bodies[b].mass for b in (f.i, f.j) if not M.bodies[b].fixed)
-                    h = min([h] + ([0.5 * math.sqrt(m / f.k)] if f.k > 0 else []) + ([0.5 * m / f.c] if f.c > 0 else []))
+                    h = min([h] + ([0.5 * math.sqrt(m / f.k)] if f.k > 0 else []) + ([0.5 * m / steep(f, V_LOW)] if f.c > 0 else []))
                 elif isinstance(f, TorsionalSpringDamper):
                     m = min(float(np.linalg.eigvalsh(M.bodies[b].inertia)[0]) for b in (f.i, f.j) if not M.bodies[b].fixed)
-                    h = min([h] + ([0.5 * math.sqrt(m / f.k)] if f.k > 0 else []) + ([0.5 * m / f.c] if f.c > 0 else []))
+                    h = min([h] + ([0.5 * math.sqrt(m / f.k)] if f.k > 0 else []) + ([0.5 * m / steep(f, W_LOW)] if f.c > 0 else []))
+                if getattr(f, "ce", 1) < 0 and f.c > 0 and h < 1e-5: raise ValueError("a damper with a negative exponent is too stiff near standstill for rigid contact or joint limits. Use elastic contact, a smaller damping constant or a positive exponent")
             if any(getattr(f, "refs", False) for f in M.forces): slow = f"A force uses results in its expression. This solver takes fixed steps of {h * 1e3:.3g} ms; if such a force is stiff (IMPACT, BISTOP), compare with a run without rigid contact and limits."
             res, hits, st = simulate_rigid(M, self.shapes, self.rigid, t_end, dt, h, progress, self.events, self.limits)
         elif self.contacts:                     # stiff: implicit integrator, steps short enough not to miss a contact
             res = M.simulate_stiff(t_end, dt, rtol=1e-5 * tol, atol=1e-7 * tol, jac_step=1e-7, callback=cb, events=self.events, step_limit=lambda S, a, al: min(c.max_step(S, a, al) for c in self.contacts))
-        elif M.friction and not flex:
+        elif (M.friction or any(getattr(f, "ce", 1) < 0 and f.c > 0 for f in M.forces)) and not flex:
             res = M.simulate_stiff(t_end, dt, rtol=1e-7 * tol, atol=1e-10 * tol, atol_v=1e-8, jac_step=1e-7, callback=cb, events=self.events)
         elif flex:
             res = M.simulate_stiff(t_end, dt, rtol=1e-6 * tol, atol=1e-9 * tol, atol_v=1e-7, jac_step=1e-7, callback=cb, events=self.events)
@@ -317,6 +318,8 @@ class NativeEngine(Engine):
         jn = [j.name for j in scene.joints] + [c.name for c in scene.couplings if c.kind in ("gear", "rack")]
         F = np.zeros((T, len(jn), 3)); Mo = np.zeros_like(F); Fl = np.zeros_like(F); Ml = np.zeros_like(F)
         eff = {}; pw = {}; refl = {}; notes = []
+        slow_d = [d.name for d, f in zip([x for x in scene.forces if x.kind in ("spring", "torsion")], [f for f in M.forces if hasattr(f, "ce")]) if f.ce < 0 and f.c > 0 and min(abs(f.rate(fr.S)) for fr in res.frames) < (V_LOW if isinstance(f, SpringDamper) else W_LOW)]
+        if slow_d: notes.append("the force of a damper with a negative exponent grows without limit towards standstill. Below 1 mm/s or 1 deg/s it is held and falls to 0 at standstill: " + ", ".join(slow_d))
         pts = np.zeros_like(F); motion = {}
         for k, name in enumerate(jn):
             jt = self.joint_map[name]

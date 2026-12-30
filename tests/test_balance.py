@@ -98,6 +98,7 @@ CASES = {
     "acceleration servo": servo,
     "distance that changes": lambda: one("distance", point2=[.3, .1, .05], motor=MotorDef("oscillating", dict(amplitude=.03, freq_hz=3.0))), "angle that changes": lambda: one("angle", ax=(1, 0, 0), axis2=[1, 1, 0], motor=MotorDef("distance", dict(displacement=.4, start=0.0, duration=.15))),
     "motor follows a result": lambda: with_(1, motor=MotorDef("expression", dict(text="2*DTOR*{j1.angle}", quantity="displacement"))),
+    "damper with a negative exponent": lambda: arm(forces=[F("s", "spring", a=GROUND, b="b", point_a=[.3, .2, 0], point_b=[.35, 0, .05], k=300., c=2e-5, c_exp=-1.)]),
     "force from an acceleration": lambda: plus(F("fa", "applied", part="a", point=[.2, 0, 0], direction=[0, 1, 0], magnitude=dict(kind="expression", text="-0.0005*{a.ay} + 0.2*{j1.force}"))),
     "touching curves": curves, "curve contact, rigid": lambda: disc("rigid"), "curve contact, elastic": lambda: disc("elastic"),
     "precise contact": precise, "rigid contact": lambda: drop("rigid"), "elastic contact": lambda: drop("elastic"), "contact groups": lambda: drop("rigid", True),

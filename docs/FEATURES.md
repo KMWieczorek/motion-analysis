@@ -43,7 +43,7 @@ Assembly mates are used as joints. Mate types the pages mention: concentric, coi
 | Path mate and path-mate motor (displacement, velocity or acceleration along a path) | R+ | `Chunk818636126`, `HIDD_DVE_AEMSIM_MOTORS_NEW` | **Built** (edge picked in the 3D view or points from a file; part B can follow the direction of the path and keep from rolling) |
 | Mate primitives: point-to-plane (1 trans), point-to-line (2 trans), perpendicular (1 rot), parallel axis (2 rot), line-to-plane (1 trans + 1 rot) | R | `c_about_mate_primitives` | **Built** |
 | Mate location override (joint reaction point) | R | `t_specifying_mate_location` | **Built** (joint point is free) |
-| Joint friction (Coulomb, dynamic only, depends on joint geometry and coefficient from materials) | R | `c_friction_overview_motion` | **Partly**: revolute, cylindrical, prismatic, spherical, planar, universal; coefficient typed in or from the material table |
+| Joint friction (Coulomb, dynamic only, depends on joint geometry and coefficient from materials) | R | `c_friction_overview_motion` | **Built** for all geometries the help lists (spherical, cylindrical, translational, planar, universal) and for hinges; coefficient typed in or from the material table |
 | Unsupported in Motion Analysis: width mates, slot mates, coincident mates of coordinate systems; symmetry only with two geometries | note | `c_Mates_Motion_Analysis_Studies` | - |
 | Cam, gear, screw, rack-pinion and other "mechanical" mates | ? | Not in the pages read for Motion Analysis. Not claimed. | **Built** here (spur gears, rack, screw, cam by lift profile, ratio) |
 
@@ -89,7 +89,7 @@ Status: automatic handling, the warning, mate primitives and bushings (single jo
 | Gravity: one per study, direction by face/edge/axis, numeric value, default standard gravity | R | `HIDD_DVE_SIM_GRAVITY` | **Built** (any direction, typed or picked from a face) |
 | Linear spring: constant, exponent, free length, force between two points, optional damper | R | `HIDD_DVE_SIM_SPRINGS` | **Built** |
 | Torsional spring: constant, exponent, free angle, second part optional (ground) | R | same, `t_creating_torsional_springs_dampers` | **Built** (full turns counted) |
-| Linear and torsional damper: constant, exponent | R | `HIDD_DVE_SIM_DAMPERS` | **Partly**: exponents 1 to 4; negative ones are refused because the force at standstill would be infinite |
+| Linear and torsional damper: constant, exponent | R | `HIDD_DVE_SIM_DAMPERS` | **Built**: exponents -4 to -1 and 1 to 4. With a negative exponent the force would be infinite at standstill; below 1 mm/s or 1 deg/s it is held and falls to 0 (own choice, a note says so when it happens) |
 | Spring display (coil diameter, coils, wire diameter) | R+ | UI only | **Built**: coils follow the parts during the animation; torsional springs as a flat spiral; starting sizes follow from the length (own choice) |
 | Initial velocity (linear and angular) | R | `c_displace_velocity_accel_plots` | **Built** |
 | Function Builder; expressions of time, cycle angle and results; supported functions (ABS, SIN, COS, ATAN2, BISTOP, IMPACT, IF, MAX, MIN, MOD, CHEBY, FORCOS, FORSIN, HAVSIN, ...; list read only up to MOD, remainder unread) | R | `c_Supported_Functions_SWMotion`, `r_expressions_functions_forces_motions` | **Built**: all functions of the list, time and cycle angle for motors and forces; results in force and motor expressions: position, angle, travel, speed, distance, acceleration, joint force and moment, motor force and power |
