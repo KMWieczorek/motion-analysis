@@ -118,7 +118,7 @@ Built: rigid contact without penetration (standard) and the elastic law of the h
 | Feature | Scope | Note | Status |
 |---|---|---|---|
 | 3D solid body contact; pairs from a selection set, or two contact groups (pairs = n1 x n2, within-group ignored) | R+ | Needs mesh or analytic geometry collision | **Built** (all listed parts, or two groups) |
-| "Use Precise Contact" (analytic surfaces) versus polygon approximation; 3D contact resolution, accuracy settings | R+ | `HIDD_MOTION_STUDY_PROPERTIES` | **Built** for rigid contact, on by default: contact points, normals and gaps on the true CAD faces and edges (`motion/precise.py`). Elastic contact, collision check and events use triangles (0.02 mm asked for; free-form faces can be further off, 0.05 mm was measured on a test shape) |
+| "Use Precise Contact" (analytic surfaces) versus polygon approximation; 3D contact resolution, accuracy settings | R+ | `HIDD_MOTION_STUDY_PROPERTIES` | **Built**, on by default: contact points, normals and depths on the true CAD faces and edges (`motion/precise.py`), for rigid and elastic contact. Two flat faces on each other keep the area method in elastic contact, which is exact there. Collision check and events use triangles (0.02 mm asked for; free-form faces can be further off, 0.05 mm was measured on a test shape) |
 | Material-pair based elastic and friction properties (order independent, e.g. rubber-steel) | R | the help does not print the values of its table | **Built**: own table of pairs, can be changed in the window; comes with friction values from named sources, without stiffness or damping values |
 | Impact model: Fn = k g^e + STEP(g, 0, 0, dmax, cmax) dg/dt (stiffness, exponent, max damping, penetration) | R | `HIDD_DVE_SIM_3DCONTACT` | **Built** (elastic contact) |
 | Restitution coefficient input | R | same (how it maps to the impact parameters is not stated, **?**) | **Built** (rigid contact) |
@@ -149,7 +149,7 @@ Built: all result types in the table; several curves on one plot, CSV export, mo
 acceleration can be seen from another part: that observer turns with the part, and the axes are the part's axes, which equal the world axes at the start. Angles start at zero in the
 start pose. Own choices where the help gives no formula: Rodrigues parameters = axis x tan(angle / 2); projection angle = angle of the part's next axis seen along the chosen axis;
 the third point of a 3-point angle is its corner; radial velocity is along the line from the reference point. Plot properties: titles, ranges, text size, grid, legend, curve thickness,
-number format, dark or light background, time mark; colour and line style of single curves with the button above the plot. Not built: font choice, one plot with two vertical axes.
+number format, dark or light background, time mark; colour and line style of single curves with the button above the plot. Font choice; every curve can be put on a second vertical axis on the right, with its own title and range.
 Sensors watch one curve: largest, smallest, average, root mean square, last value or value at a time (average and root mean square are over time, trapezoid rule between output steps),
 with an alert above, below, between or not between limits. Arrows: reaction force and moment, contact force, displacement, velocity, acceleration, angular velocity; each kind has its own scale.
 Plots against time, frame number or another curve. Own coordinate systems, fixed or moving with a part, give the components of positions, velocities, accelerations, momentum and forces;

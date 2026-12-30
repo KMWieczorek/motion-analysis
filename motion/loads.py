@@ -66,7 +66,7 @@ def unbalanced(res, scene, tol=1e-4):
         i = res.body(n); L = [l for l in res.loads if l["part"] == n]; g = scene.part(n)
         F = max([np.linalg.norm(l["force"], axis=1).max() for l in L] + [g.mass * np.linalg.norm(res.a[:, i], axis=1).max(), g.mass * float(np.linalg.norm(res.gravity))])
         T = max([np.linalg.norm(l["moment"] + np.cross(l["point"] - res.r[:, i], l["force"]), axis=1).max() for l in L] + [np.linalg.norm(res.alpha[:, i], axis=1).max() * float(np.linalg.norm(g.inertia)), F * math.sqrt(float(np.trace(np.array(g.inertia))) / g.mass)])
-        if f > tol * F or m > tol * T: out.append(f"check failed: the loads on '{n}' do not balance its motion (left over: {f:.3g} N, {m:.3g} N m). Do not use these loads.")
+        if f > tol * F + 1e-12 or m > tol * T + 1e-12: out.append(f"check failed: the loads on '{n}' do not balance its motion (left over: {f:.3g} N, {m:.3g} N m). Do not use these loads.")
     return out
 
 

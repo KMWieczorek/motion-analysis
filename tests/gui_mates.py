@@ -39,7 +39,18 @@ def main():
     check([t.get_text() for t in ax.get_xticklabels()][1].count(".") == 1 and len([t.get_text() for t in ax.get_xticklabels()][1].split(".")[1]) == 1, f"numbers with one decimal {[t.get_text() for t in ax.get_xticklabels()]}"); check(win.fig.get_facecolor()[0] == 1.0 and not win._cursor.get_visible(), "light background, no time mark"); shot(win, "m_plot")
     win.set_frame(50); solve(); check(win.ax.get_title() == "Wheel height" and np.allclose(win.ax.get_xlim(), (.2, .8)), "kept after solving again"); check(Scene.from_json(sc.to_json()).settings["plot"]["title"] == "Wheel height", "kept in the study file")
     q = load_defaults()["plot"]; check(q["theme"] == "light" and q["width"] == 3 and "title" not in q and "xlim" not in q, "defaults without title and range")
-    run_dialog(lambda d: (choose(P(d, "theme"), "dark"), choose(P(d, "legend"), "none"), tick(P(d, "xlim")), ok(d)), lambda: click(b)); check(win.ax.get_legend() is None and win.ax.get_xlim()[1] > .9, "legend off, range automatic again"); check(app.activeModalWidget() is None and not win.errors, f"no error boxes or logged errors {win.errors}")
+    run_dialog(lambda d: (choose(P(d, "theme"), "dark"), choose(P(d, "legend"), "none"), tick(P(d, "xlim")), ok(d)), lambda: click(b)); check(win.ax.get_legend() is None and win.ax.get_xlim()[1] > .9, "legend off, range automatic again")
+    # second vertical axis and font
+    check(win.ax2 is None, "one vertical axis so far"); from PySide6.QtTest import QTest
+    choose(win.item, "Position of point"); choose(win.target, "wheel"); choose(win.comp, "X"); c = win.findChild(W.QCheckBox, "plot_right"); win.plot_scroll.ensureWidgetVisible(c); pump(100); tick(c); a = win.findChild(W.QPushButton, "plot_add"); win.plot_scroll.ensureWidgetVisible(a); pump(100); click(a)
+    data = lambda ax: [l for l in ax.lines if len(l.get_xdata()) > 2]; check(win.ax2 is not None and len(data(win.ax)) == 1 and len(data(win.ax2)) == 1 and np.allclose(data(win.ax2)[0].get_ydata(), win.curves[1][2]) and data(win.ax)[0].get_color() != data(win.ax2)[0].get_color(), "second curve on the right-hand axis in another colour")
+    def right(d):
+        l = P(d, "curves"); check([l.item(k).checkState() == Qt.Checked for k in range(l.count())] == [False, True], "list shows which curve is on the right"); type_line(P(d, "ylabel2"), "Sideways in mm"); choose(P(d, "font"), "Arial"); choose(P(d, "legend"), "upper right"); tick(P(d, "ylim2")); type_into(P(d, "ylim20"), "-500"); type_into(P(d, "ylim21"), "700"); shot(d, "m_right"); ok(d)
+    win.plot_scroll.ensureWidgetVisible(b); pump(100); run_dialog(right, lambda: click(b)); win.canvas.draw(); T = [t.get_text() for t in win.ax2.get_legend().get_texts()]
+    check(win.ax2.get_ylabel() == "Sideways in mm" and np.allclose(win.ax2.get_ylim(), (-500, 700)) and len(T) == 2 and T[1].endswith("[right]") and win.ax2.yaxis.get_ticks_position() == "right", f"title, range and legend of the right-hand axis {T}")
+    check(all(t.get_fontfamily() == ["Arial"] for t in (win.ax.xaxis.label, win.ax.yaxis.label, win.ax.title, win.ax.get_xticklabels()[0], win.ax2.get_yticklabels()[0], win.ax2.get_legend().get_texts()[0])), "font used everywhere"); shot(win, "m_two_axes"); check([s["right"] for s in Scene.from_json(sc.to_json()).curves] == [False, True], "kept in the study file")
+    def back(d): l = P(d, "curves"); r = l.visualItemRect(l.item(1)); QTest.mouseClick(l.viewport(), Qt.LeftButton, pos=QPoint(r.left() + 10, r.center().y())); ok(d)
+    run_dialog(back, lambda: click(b)); check(win.ax2 is None and len(data(win.ax)) == 2, "back to one axis"); check(app.activeModalWidget() is None and not win.errors, f"no error boxes or logged errors {win.errors}")
 
 
 if __name__ == "__main__":

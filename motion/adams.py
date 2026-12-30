@@ -6,7 +6,7 @@ What the export cannot express is left out, named in the file and returned."""
 import math, os, re, textwrap
 from dataclasses import replace
 import numpy as np
-from .core import cross, perpendicular_pair
+from .core import V_LOW, W_LOW, cross, perpendicular_pair
 from .functions import Constant, Harmonic, Linear, Step
 from .scene import GROUND, LINEAR, force_function
 
@@ -125,6 +125,7 @@ def export_adams(path, scene, engine=None):
         if c.params.get("pressure_angle"): out.append(f"coupling '{c.name}': the pressure angle is left out, so the force that pushes the gears apart is missing")
 
     D.title("FORCES"); g = np.zeros(3)
+    def slow(k, x, n, low): u = f"MIN(ABS({x})/{num(low)}, 1)"; return f"-{num(k)}*MAX(ABS({x}), {num(low)})**({num(n)})*SIGN({u}*(1.5-0.5*{u}**2), {x})"      # damper with a negative exponent, as core.damping
     power = lambda k, x, n: f"-{num(k)}*({x})" if n == 1 else f"-{num(k)}*SIGN(ABS({x})**{num(n)}, {x})"
     for f in sc.forces:
         p = f.params
@@ -133,7 +134,7 @@ def export_adams(path, scene, engine=None):
             tors = f.kind == "torsion"; qa, qb = (p["point"],) * 2 if tors else (p["point_a"], p["point_b"]); R = frame(p["axis"]) if tors else None; I, J = D.marker(pid[p["b"]], qb, R), D.marker(pid[p["a"]], qa, R)
             if pid[p["a"]] == pid[p["b"]]: out.append(f"spring '{f.name}': between two fixed parts, not needed"); continue
             L0 = p.get("free_angle", 0.0) if tors else p.get("free_length"); L0 = float(np.linalg.norm(np.subtract(qb, qa))) if L0 is None else L0; x, v = (f"AZ({I}, {J})", f"WZ({I}, {J}, {J})") if tors else (f"DM({I}, {J})", f"VR({I}, {J})")
-            x = f"{x} {'-' if L0 >= 0 else '+'} {num(abs(L0))}"; t = [power(p[k], y, p.get(k + "_exp", 1.0)) for k, y in (("k", x), ("c", v)) if p.get(k)]; D.add(f"SFORCE/{D.id('SFORCE')}", "ROTATION" if tors else "TRANSLATION", f"I = {I}", f"J = {J}", "FUNCTION = " + (" ".join(t) or "0"), name=f.name); continue
+            x = f"{x} {'-' if L0 >= 0 else '+'} {num(abs(L0))}"; t = [slow(p[k], y, p["c_exp"], W_LOW if tors else V_LOW) if k == "c" and p.get("c_exp", 1.0) < 0 else power(p[k], y, p.get(k + "_exp", 1.0)) for k, y in (("k", x), ("c", v)) if p.get(k)]; D.add(f"SFORCE/{D.id('SFORCE')}", "ROTATION" if tors else "TRANSLATION", f"I = {I}", f"J = {J}", "FUNCTION = " + (" ".join(t) or "0"), name=f.name); continue
         fn = force_function(p.get("magnitude", 0.0))
         if getattr(getattr(fn, "f", fn), "refs", None): out.append(f"force '{f.name}' LEFT OUT: its expression uses results"); continue
         if pid[p["part"]] == 1 and (not p.get("reaction") or pid[p["reaction"]] == 1): out.append(f"force '{f.name}': acts on fixed parts only, not needed"); continue

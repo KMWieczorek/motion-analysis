@@ -142,7 +142,7 @@ def curve(res, project, c):
 
 def raw_curve(res, project, c):
     """(t, y, label) of a stored curve: dict(category, name, target, comp and the optional arguments of evaluate)."""
-    c = dict(c); return evaluate(res, project, c.pop("category"), c.pop("name"), c.pop("target"), c.pop("comp", "Magnitude"), **c)
+    c = dict(c); c.pop("right", None); return evaluate(res, project, c.pop("category"), c.pop("name"), c.pop("target"), c.pop("comp", "Magnitude"), **c)
 
 
 def sensor(res, project, s):

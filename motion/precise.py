@@ -16,6 +16,7 @@ from OCP.GeomAbs import GeomAbs_Cone, GeomAbs_Cylinder, GeomAbs_Plane, GeomAbs_S
 from OCP.ShapeAnalysis import ShapeAnalysis_Surface
 from OCP.TopAbs import TopAbs_EDGE, TopAbs_FACE, TopAbs_OUT, TopAbs_REVERSED
 from OCP.TopExp import TopExp
+from OCP.TopoDS import TopoDS
 from OCP.TopTools import TopTools_IndexedDataMapOfShapeListOfShape
 from OCP.gp import gp_Pnt, gp_Pnt2d, gp_Vec
 
@@ -140,7 +141,6 @@ class Solid:
         for sh in shapes:
             F = [Face(f.wrapped) for f in sh.Faces()]; m = TopTools_IndexedDataMapOfShapeListOfShape(); TopExp.MapShapesAndAncestors_s(sh.wrapped, TopAbs_EDGE, TopAbs_FACE, m); self.faces += F
             for k in range(1, m.Extent() + 1):
-                from OCP.TopoDS import TopoDS
                 e = TopoDS.Edge_s(m.FindKey(k)); own = [next(f for f in F if f.shape.IsSame(x)) for x in m.FindFromIndex(k)]
                 if BRep_Tool.Degenerated_s(e):
                     if own[0].kind == GeomAbs_Cone:
@@ -152,6 +152,14 @@ class Solid:
                 self.edges.append(E)
         self.off = max((f.off for f in self.faces), default=0.0) * 1e-3                    # m, distance of the triangles from the true faces
         self.box = {k: (np.array([f.lo for f in l]).reshape(-1, 3), np.array([f.hi for f in l]).reshape(-1, 3)) for k, l in (("faces", self.faces), ("edges", self.edges), ("tips", self.tips))}
+
+    def flat(self, x, n):
+        """True if a plane face passes by x (mm) and looks along n, within SMALL."""
+        for f in self.near("faces", x):
+            if f.kind == GeomAbs_Plane:
+                r = f.at(x)
+                if r is not None and r[1] @ n > 1 - 0.5 * SMALL ** 2: return True
+        return False
 
     def near(self, what, x): lo, hi = self.box[what]; l = getattr(self, what); return [l[k] for k in np.nonzero(((lo <= x) & (x <= hi)).all(axis=1))[0]]
 

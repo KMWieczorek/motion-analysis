@@ -97,6 +97,51 @@ def _overlap(a, ra, Aa, b, rb, Ab):
     return out
 
 
+def _ends(l):
+    """Without the points that lie between two others: whether one is found there depends on the triangles and must not matter."""
+    if len(l) < 3: return l
+    P = np.array([g[0] for g in l]); out = []
+    for k, p in enumerate(P):
+        D = np.delete(P, k, axis=0) - p; L = np.sqrt((D * D).sum(axis=1)); U = D / L[:, None]
+        if (U @ U.T).min() > -1 + 1e-9: out.append(l[k])
+    return out
+
+
+def exact_points(a, ra, Aa, b, rb, Ab, count):
+    """The same as overlap() on the true surfaces: (list of (share, depth, normal pushing a away, point), regions as from overlap()). Regions are used where
+    two plane faces lie on each other: there they are exact, and the points on a round rim would jump about. Elsewhere points of one patch with
+    the same normal share its force in proportion to their depth, line by line: the sum does not depend on their number, and a point that leaves takes no force with it.
+    Only regions where no true contact point was found."""
+    from .precise import refine
+    from .rigid import MARGIN, _pick, find
+    key = ("exact", a.id, b.id, ra.tobytes(), Aa.tobytes(), rb.tobytes(), Ab.tobytes())
+    if key in _seen: return _seen[key]
+    while len(_seen) > 200: _seen.pop(next(iter(_seen)))
+    grow = MARGIN + 1.2 * (a.exact.off + b.exact.off) + 1e-6; raw = find(a, ra, Aa, b, rb, Ab, 0, 1, None, grow, True); out = []; used = []; found = not raw; flat = []; area = []
+    for q in sorted({P.reg for P in raw}):
+        S = [P for P in raw if P.reg == q]; dirs = []
+        for P in S:                                                         # patches between two plane faces first: they need no search for points
+            if any(P.n @ m > 0.9999 for m in dirs): continue
+            dirs.append(P.n); p = min((x for x in S if x.n @ P.n > 0.9999), key=lambda x: x.gap).p
+            if any(P.n @ m > 0.9996 for m in flat) or not a.exact.flat(Aa.T @ (p - ra) * 1e3 + a.exact.com, Aa.T @ P.n) or not b.exact.flat(Ab.T @ (p - rb) * 1e3 + b.exact.com, -Ab.T @ P.n): continue
+            reg = [r for r in overlap(a, ra, Aa, b, rb, Ab) if -(r[2] @ P.n) > 0.9996 * np.linalg.norm(r[2])]
+            if reg: flat.append(P.n); area += reg; found = True
+        S = [(P.p, P.n, P.gap) for P in S if not any(P.n @ m > 0.9996 for m in flat)]
+        if not S: continue
+        got, _ = refine(a.exact, ra, Aa, b.exact, rb, Ab, S, grow); found = found or bool(got)
+        got = [g for g in got if g[2] < 0 and not any(g[1] @ m > 0.9996 for m in flat) and not any((g[0] - u[0]) @ (g[0] - u[0]) < 1e-14 and g[1] @ u[1] > 0.999999 for u in used)]; used += got
+        while got:
+            same = [g for g in got if g[1] @ got[0][1] > 0.9999]; got = [g for g in got if g[1] @ got[0][1] <= 0.9999]; lines = []
+            while same:                                                     # exactly the same normal: points of one line or plane
+                l = [g for g in same if g[1] @ same[0][1] > 1 - 1e-8]; same = [g for g in same if g[1] @ same[0][1] <= 1 - 1e-8]; l = _ends(l); d = np.array([-g[2] for g in l])
+                if len(l) > 4: k = _pick(np.array([g[0] for g in l]), d, l[0][1], 2 * d.max()); l, d = [l[m] for m in k], d[k]
+                lines.append((l, d))
+            top = sum(d.max() for _, d in lines); out += [(d.max() / top * x / d.sum(), x, -g[1], g[0]) for l, d in lines for g, x in zip(l, d)]
+    count[0] += bool(raw)
+    if not found: count[1] += 1
+    _seen[key] = (out, area) if found else ([], overlap(a, ra, Aa, b, rb, Ab)); return _seen[key]
+
+
 class ContactForce(Force):
     """shapes: body index -> CollisionShape. pairs: (i, j) body indices tested against each other."""
 
@@ -107,6 +152,7 @@ class ContactForce(Force):
         self.k, self.e, self.cmax, self.dmax = k, exp, cmax, dmax
         self.mu_s, self.mu_d, self.v_s, self.v_d = mu_s, mu_d, v_s, v_d
         self.last = {}                      # (i, j) -> force on body i
+        self.count = [0, 0]                 # precise contact: overlaps looked at, and those without a true contact point
 
     def mu(self, s):
         if s <= self.v_s: return smooth_step(s, 0.0, 0.0, self.v_s, self.mu_s)
@@ -116,7 +162,13 @@ class ContactForce(Force):
         self.last = {}; self.where = {}; self.tang = {}
         for i, j in self.pairs:
             tot = np.zeros(3); fr = np.zeros(3); mom = np.zeros(3); wp = np.zeros(3); wt = 0.0
-            for vol, area, av, p, J in overlap(self.shapes[i], S.r[i], S.A[i], self.shapes[j], S.r[j], S.A[j]):
+            x = (self.shapes[i], S.r[i], S.A[i], self.shapes[j], S.r[j], S.A[j]); points, regions = exact_points(*x, self.count) if getattr(x[0], "exact", None) and getattr(x[3], "exact", None) else ((), None)
+            for share, g, n, p in points:
+                vr = S.v[i] + cross(S.w[i], p - S.r[i]) - S.v[j] - cross(S.w[j], p - S.r[j]); vn = vr @ n; vt = vr - vn * n; s = math.sqrt(vt @ vt)
+                Fn = share * max(self.k * g ** self.e - smooth_step(g, 0.0, 0.0, self.dmax, self.cmax) * vn, 0.0); f = Fn * n
+                if s > 0: f = f - self.mu(s) * Fn * vt / s
+                F[i] += f; T[i] += cross(p - S.r[i], f); F[j] -= f; T[j] -= cross(p - S.r[j], f); tot += f; fr += f - Fn * n; mom += cross(p, f); L = math.sqrt(f @ f); wp += L * p; wt += L
+            for vol, area, av, p, J in overlap(*x) if regions is None else regions:
                 L = np.linalg.norm(av)
                 if L < 1e-9 * area: continue                    # balanced all round, no net push
                 n = av / L; g = vol / area

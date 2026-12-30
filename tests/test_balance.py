@@ -72,10 +72,11 @@ def servo():
     sc.events = [acc("u", .05, 40., .06), acc("d", .1537, -25., 0.0)]; return sc
 
 
-def precise():
+def precise(sink=0.0, **k):
+    """sink (mm): starts at this depth; elastic contact carries the weight from the first moment only at its depth of rest, (m g / k)^(2/3) = 4.4828 um here."""
     import cadquery as cq
     from test_precise import cad
-    sc = cad(dict(floor=(cq.Workplane().box(300, 80, 20).translate((0, 0, -10)).val(), True), roll=(cq.Workplane().cylinder(30, 12).edges(">Z").fillet(3).val().rotate(cq.Vector(0, 0, 0), cq.Vector(1, 0, 0), 90).moved(cq.Location(cq.Vector(0, 0, 12))), False)), mu_s=.3, mu_d=.2)
+    sc = cad(dict(floor=(cq.Workplane().box(300, 80, 20).translate((0, 0, -10)).val(), True), roll=(cq.Workplane().cylinder(30, 12).edges(">Z").fillet(3).val().rotate(cq.Vector(0, 0, 0), cq.Vector(1, 0, 0), 90).moved(cq.Location(cq.Vector(0, 0, 12 - sink))), False)), **{**dict(mu_s=.3, mu_d=.2), **k})
     sc.forces[0].params["g"] = [2.0, 0, -9.0]; return sc
 
 
@@ -101,9 +102,9 @@ CASES = {
     "damper with a negative exponent": lambda: arm(forces=[F("s", "spring", a=GROUND, b="b", point_a=[.3, .2, 0], point_b=[.35, 0, .05], k=300., c=2e-5, c_exp=-1.)]),
     "force from an acceleration": lambda: plus(F("fa", "applied", part="a", point=[.2, 0, 0], direction=[0, 1, 0], magnitude=dict(kind="expression", text="-0.0005*{a.ay} + 0.2*{j1.force}"))),
     "touching curves": curves, "curve contact, rigid": lambda: disc("rigid"), "curve contact, elastic": lambda: disc("elastic"),
-    "precise contact": precise, "rigid contact": lambda: drop("rigid"), "elastic contact": lambda: drop("elastic"), "contact groups": lambda: drop("rigid", True),
+    "precise contact": precise, "precise contact, elastic": lambda: precise(sink=.0044828, model="elastic", k=1e8, exp=1.5, cmax=500., dmax=1e-5), "rigid contact": lambda: drop("rigid"), "elastic contact": lambda: drop("elastic"), "contact groups": lambda: drop("rigid", True),
 }
-NOT_RIGID = {"motor follows a result", "curve contact, elastic", "bushing", "bushing per direction", "elastic contact"}; ALREADY = {"precise contact", "curve contact, rigid", "rigid contact", "contact groups", "joint limits"}
+NOT_RIGID = {"precise contact, elastic", "motor follows a result", "curve contact, elastic", "bushing", "bushing per direction", "elastic contact"}; ALREADY = {"precise contact", "curve contact, rigid", "rigid contact", "contact groups", "joint limits"}
 
 
 def check_file(path, tol):

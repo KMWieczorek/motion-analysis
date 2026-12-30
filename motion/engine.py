@@ -241,10 +241,10 @@ class NativeEngine(Engine):
                     if n not in scene.collision: raise ValueError(f"no collision geometry for part '{n}'")
                     if n not in cache: cache[n] = CollisionShape(scene.collision[n]["v"], scene.collision[n]["f"], n)
                     shapes[i] = cache[n]
+                for i in shapes if scene.settings.get("precise") else ():
+                    n = M.bodies[i].name; sh = scene.collision[n].get("shapes")
+                    if sh and getattr(shapes[i], "exact", None) is None: shapes[i].exact = Solid(sh, scene.part(n).com)
                 if p.get("model", "elastic") == "rigid":
-                    for i in shapes if scene.settings.get("precise") else ():
-                        n = M.bodies[i].name; sh = scene.collision[n].get("shapes")
-                        if sh and getattr(shapes[i], "exact", None) is None: shapes[i].exact = Solid(sh, scene.part(n).com)
                     self.rigid.append((pairs, dict(e=p.get("e", 0.0), mu_s=p.get("mu_s", 0.0), mu_d=p.get("mu_d", 0.0), v_slide=p.get("v_slide", 1e-3), v_impact=p.get("v_impact", 0.01))))
                     self.shapes.update(shapes); continue
                 cf = ContactForce(shapes, pairs, k=p.get("k", 1e6), exp=p.get("exp", 1.5), cmax=p.get("cmax", 50.0), dmax=p.get("dmax", 1e-4),
@@ -382,9 +382,10 @@ class NativeEngine(Engine):
         if bad: out.notes.append("friction in " + ", ".join(f"'{b}'" for b in bad) + ": rigid parts do not determine how the load is shared between these joints, so this friction is not reliable. Use bushings or remove redundant joints.")
         if slow: out.notes.append(slow)
         if scene.settings.get("precise") and any("shapes" in c for c in scene.collision.values()):
-            rough = sorted({x.name for x in self.shapes.values() if getattr(x, "exact", None) is None}) if self.rigid else []
+            rough = sorted({x.name for l in (self.shapes, *(c.shapes for c in self.contacts if hasattr(c, "count"))) for x in l.values() if getattr(x, "exact", None) is None}) if self.rigid or self.contacts else []
             if rough: out.notes.append("no CAD surfaces for " + ", ".join(rough) + ": contact with these parts uses triangles.")
-            if st is not None and st.seen[1]: out.notes.append(f"precise contact: no contact point on the true surfaces or edges was found in {st.seen[1]} of {st.seen[0]} cases; the triangles were used there.")
+            seen = st.seen if st is not None else np.sum([c.count for c in self.contacts if hasattr(c, "count")] + [[0, 0]], axis=0)
+            if seen[1]: out.notes.append(f"precise contact: no contact point on the true surfaces or edges was found in {seen[1]} of {seen[0]} cases; the triangles were used there.")
         out.loads = part_loads(M, res, scene, self.joint_map, out); out.solved = scene; out.notes += unbalanced(out, scene)
         out.notes = getattr(scene, "group_notes", []) + out.notes
         if scene is not full: expand(out, full, scene)

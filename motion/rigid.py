@@ -34,6 +34,7 @@ class Point:
     gap: float
     law: dict
     stop: object = None  # (JointLimit, sign) for the stop of a joint; then there is no face, only a row on the speeds
+    reg: int = 0         # which separate patch of the overlap it belongs to
 
 
 class JointLimit:
@@ -111,10 +112,11 @@ def find(a, ra, Aa, b, rb, Ab, i, j, law, grow=MARGIN, seeds=False):
     if np.any(np.abs(d) > np.abs(Aa) @ a.half + np.abs(Ab) @ b.half + 2 * grow): return []
     both = inflate(a, grow) ^ b.solid.transform(np.column_stack([Aa.T @ Ab, Aa.T @ (rb - ra)]))
     if both.is_empty(): return []
-    out = []; ida = a.big.original_id()
+    out = []; ida = a.big.original_id(); patch = 0
     def add(P, n, t, sel):
-        for k in sel: out.append(Point(i, j, ra + Aa @ P[k], Aa @ n, grow - float(t[k]), law))
+        for k in sel: out.append(Point(i, j, ra + Aa @ P[k], Aa @ n, grow - float(t[k]), law, None, patch))
     for reg in both.decompose():
+        patch += 1
         me = reg.to_mesh64(); V = np.asarray(me.vert_properties)[:, :3]; f = np.asarray(me.tri_verts).astype(np.int64)
         isa = np.repeat(np.asarray(me.run_original_id), np.diff(np.asarray(me.run_index).astype(np.int64)) // 3) == ida
         o = V.mean(axis=0); X = V - o; T = X[f]; cr = 0.5 * np.cross(T[:, 1] - T[:, 0], T[:, 2] - T[:, 0]); ar = np.linalg.norm(cr, axis=1)

@@ -64,7 +64,7 @@ class File:
         def vr(i, j): a, b = P(i, j); return float((a[2] - b[2]) @ (a[0] - b[0]) / dm(i, j))
         def wz(i, j, r): a, b = P(i, j); return float((a[3] - b[3]) @ self.at(r, k)[1][:, 2])
         def step(x, x0, h0, x1, h1): s = min(max((x - x0) / (x1 - x0), 0), 1); return h0 + (h1 - h0) * s * s * (3 - 2 * s)
-        return float(eval(text, {"__builtins__": {}}, dict(TIME=self.res.t[k], SIN=math.sin, ABS=abs, SIGN=lambda a, b: math.copysign(abs(a), b), STEP=step, CUBSPL=lambda x, z, n: float(self.S[n](x)), DM=dm, VR=vr, WZ=wz, AZ=lambda i, j: self.az(i, j, k))))
+        return float(eval(text, {"__builtins__": {}}, dict(TIME=self.res.t[k], SIN=math.sin, ABS=abs, MIN=min, MAX=max, SIGN=lambda a, b: math.copysign(abs(a), b), STEP=step, CUBSPL=lambda x, z, n: float(self.S[n](x)), DM=dm, VR=vr, WZ=wz, AZ=lambda i, j: self.az(i, j, k))))
 
 
 def check(sc, tmp_path, T=.2, tol=1e-6, tamper=None):

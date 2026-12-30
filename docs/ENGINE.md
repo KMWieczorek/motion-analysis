@@ -75,6 +75,11 @@ Triangles only say where to look; the contact is then solved on the true faces a
 | Cylinder of 30 mm rolling down 10 deg, 0.3 s | normal force m g cos within 1e-6, way within 1e-10. With triangles: way 1.7 % off, normal force up to 74 % off, because the polygon rattles |
 | Ball in a groove | period within 0.2 % of the formula, stays on the surface within 0.2 um |
 | Geneva drive | index step 90.01 deg (triangles: 90.11 deg) |
+| Elastic contact: ball on a plate, k g^1.5 = m g | depth 2.183 um as the formula (triangles: 6.56 um) |
+| Elastic contact: cylinder of 30 mm rolling down 10 deg | normal force within 1e-5 of m g cos (triangles: 16 % off), way within 0.014 % (2.7 %) |
+
+In elastic contact the depth at a curved face is the true depth of the surfaces, as in the documented law; with triangles it is the mean depth over the overlap, so the same stiffness gives a softer
+contact there. Points of one patch share its force line by line, in proportion to their depth (own choice). Two flat faces on each other use the overlap area as before. Calculation time: 2 to 5 times that of triangles.
 
 
 ## Elastic contact, optional (`motion/contact.py`)

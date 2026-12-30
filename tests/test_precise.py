@@ -92,3 +92,36 @@ def test_groups_and_notes():
     r = NativeEngine().run(sc, .1, .01); assert np.abs(r.r[:, r.body("a"), 2] - .01).max() < 1e-9 and np.allclose(r.contact_force["floor | trio"][:, 2], -sum(sc.part(n).mass for n in "abc") * g0, rtol=1e-7)
     sc = cad(two); del sc.collision["a"]["shapes"]; assert any("no CAD surfaces for a" in n for n in NativeEngine().run(sc, .02, .01).notes)
     assert Scene().settings["precise"] is True
+
+
+# ---------------------------------------------------------------- elastic contact
+LAW = dict(model="elastic", k=1e8, exp=1.5, cmax=200., dmax=1e-5, mu_s=.8, mu_d=.8)
+def floor(x=100): return W().box(x, 100, 10).translate((0, 0, -5)).val(), True
+
+
+@pytest.mark.parametrize("what", ["ball", "can"])
+def test_elastic_part_sinks_in_by_the_contact_law(what):
+    """At rest k g^1.5 = m g, where g is the depth of the true surfaces."""
+    s = W().sphere(10).translate((0, 0, 10)).val() if what == "ball" else W().cylinder(30, 12).translate((0, 0, 15)).val(); sc = cad(dict(floor=floor(), p=(s, False)), **LAW); r = NativeEngine().run(sc, .1, .002); i = r.body("p"); z = sc.part("p").com[2]
+    assert z - r.r[-1, i, 2] == pytest.approx((sc.part("p").mass * g0 / 1e8)**(2 / 3), rel=1e-7 if what == "ball" else 1e-3) and np.abs(r.w[:, i]).max() < 1e-9 and not r.notes
+
+
+@pytest.mark.parametrize("precise", [True, False])
+def test_elastic_cylinder_rolls_down_a_slope(precise):
+    th = math.radians(10); sc = cad(dict(floor=floor(400), roll=(cq.Solid.makeCylinder(15, 40, cq.Vector(-100, -20, 15), cq.Vector(0, 1, 0)), False)), precise, **LAW); sc.forces[0].params["g"] = [g0 * math.sin(th), 0, -g0 * math.cos(th)]
+    r = NativeEngine().run(sc, .3, .005); i = r.body("roll"); m = sc.part("roll").mass; F = -r.contact_force["floor | roll"][10:]; N = np.abs(F[:, 2] / (m * g0 * math.cos(th)) - 1).max()
+    if not precise: assert N > .05; return
+    assert N < 1e-5 and np.allclose(F[:, 0], -m * g0 * math.sin(th) / 3, rtol=1e-3) and r.r[-1, i, 0] + .1 == pytest.approx(g0 * math.sin(th) / 3 * r.t[-1]**2, rel=3e-4) and max(balance(r, sc)["roll"]) < 1e-6
+
+
+@pytest.mark.parametrize("what", ["box", "can", "rounded"])
+def test_elastic_part_falls_on_its_edge_and_comes_to_rest(what):
+    """Dropped at 12 degrees: contact changes between edge, rim, rounding and face. In the end it lies flat and carries its weight."""
+    s = dict(box=W().box(20, 14, 9), can=W().cylinder(9, 9), rounded=W().box(20, 14, 9).edges().fillet(2.5))[what].val().rotate(cq.Vector(0, 0, 0), cq.Vector(1, .4, 0), 12).translate(cq.Vector(0, 0, 9)); sc = cad(dict(floor=floor(), p=(s, False)), **{**LAW, "cmax": 500., "mu_s": .3, "mu_d": .2})
+    r = NativeEngine().run(sc, .25, .005); i = r.body("p"); g = (sc.part("p").mass * g0 / 1e8)**(2 / 3); assert .0045 - r.r[-1, i, 2] == pytest.approx(g, rel=.02) and np.abs(r.v[-1, i]).max() < 1e-6 and np.abs(r.w[-1, i]).max() < 1e-4 and max(balance(r, sc)["p"]) < 1e-5
+
+
+def test_balls_without_any_load_in_the_output_give_no_false_alarm():
+    """Glancing blow of two equal balls without friction or damping: the struck one leaves along the line of centres and the energy stays."""
+    sc = cad(dict(a=(W().sphere(10).val(), False), b=(W().sphere(10).translate((21, 1, 0)).val(), False)), **{**LAW, "mu_s": 0., "mu_d": 0., "cmax": 0.}); sc.forces[0].params["g"] = [0, 0, 0]; sc.parts[0].initial_velocity = [1, 0, 0]
+    r = NativeEngine().run(sc, .01, .0005); u, v = r.v[-1, r.body("a")], r.v[-1, r.body("b")]; assert not r.notes and v[0] == pytest.approx(1 - .05**2, abs=1e-3) and v[1] == pytest.approx(.05, abs=1e-3) and u @ u + v @ v == pytest.approx(1, abs=1e-4)

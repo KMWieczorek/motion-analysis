@@ -199,11 +199,11 @@ class MainWindow(W.QMainWindow):
         self.plot_ctl = ctl
         for lab, w in (("Seen from part", self.ref), ("", self.ref_com), ("Second point", self.pt2), ("", self.pick2), ("Corner on part", self.corner), ("Corner point", self.pt3), ("", self.pick3)): ctl.addRow(lab, w)
         self.pprop = W.QPushButton("Plot properties…"); self.pprop.setObjectName("plot_properties"); self.pprop.clicked.connect(self.plot_properties); self.pprop.setEnabled(False)
-        ctl.addRow(add); ctl.addRow(self.pprop); ctl.addRow(clr); ctl.addRow(trace)
+        self.on_right = W.QCheckBox("On the right-hand axis"); self.on_right.setObjectName("plot_right"); ctl.addRow(self.on_right); ctl.addRow(add); ctl.addRow(self.pprop); ctl.addRow(clr); ctl.addRow(trace)
         cw = W.QWidget(); cw.setLayout(ctl)
         self.plot_scroll = W.QScrollArea(); self.plot_scroll.setWidget(cw); self.plot_scroll.setWidgetResizable(True); self.plot_scroll.setMaximumWidth(330); self.plot_scroll.setObjectName("plot_scroll")
         pl.addWidget(self.plot_scroll)
-        self.fig = Figure(figsize=(6, 3), facecolor="#2b2d31"); self.ax = self.fig.add_subplot(111); self._style_ax()
+        self.fig = Figure(figsize=(6, 3), facecolor="#2b2d31"); self.ax = self.fig.add_subplot(111); self.ax2 = None; self._style_ax()
         self.canvas = FigureCanvasQTAgg(self.fig); self.canvas.setObjectName("plot_canvas")
         pr = W.QVBoxLayout(); pr.addWidget(NavigationToolbar2QT(self.canvas, self)); pr.addWidget(self.canvas, 1); pl.addLayout(pr, 1)
         self.plot_dock = W.QDockWidget("Results and plots", self); self.plot_dock.setWidget(pw); self.addDockWidget(QtCore.Qt.BottomDockWidgetArea, self.plot_dock)
@@ -219,8 +219,9 @@ class MainWindow(W.QMainWindow):
     def _style_ax(self): plotstyle.style(self.fig, self.ax, self._plot_style(), self.against.currentText() if self.project else "Time (s)")
 
     def plot_properties(self):
-        sc = self.project.scene; dlg = PlotDialog(self, self._plot_style(), [*self.ax.get_xlim(), *self.ax.get_ylim()])
+        sc = self.project.scene; dlg = PlotDialog(self, self._plot_style(), [*self.ax.get_xlim(), *self.ax.get_ylim(), *(self.ax2 or self.ax).get_ylim()], [(c[0], bool(s.get("right"))) for c, s in zip(self.curves, sc.curves)])
         if not dlg.exec(): return
+        for s, r in zip(sc.curves, dlg.right()): s["right"] = r
         sc.settings = {**sc.settings, "plot": dlg.result()}; self._replot()
         if dlg.keep.isChecked():
             try: save_defaults(plotstyle.without_own({**load_defaults(), "plot": dlg.result()})); self.statusBar().showMessage("Plot properties saved as defaults for new studies", 8000)
@@ -906,7 +907,7 @@ class MainWindow(W.QMainWindow):
             if item == "Angle from 3 points": kw.update(ref_point=m(self.pt2), corner=(part(self.corner), m(self.pt3)))
             elif kw.get("ref") and item in KINEMATIC: kw["ref_point"] = self.project.scene.part(kw["ref"]).com if self.ref_com.isChecked() else m(self.pt2)
             if self.plot_ctl.isRowVisible(self.axes) and self.axes.currentIndex() > 0: kw["axes"] = self.axes.currentText()
-            spec = dict(category=cat, name=item, target=tgt, comp=self.comp.currentText(), point_world=None if self.use_com.isChecked() else pt, frame=self.pframe.currentText(), **kw); t, y, lab = curve(res, self.project, spec)
+            spec = dict(category=cat, name=item, target=tgt, comp=self.comp.currentText(), point_world=None if self.use_com.isChecked() else pt, frame=self.pframe.currentText(), right=self.on_right.isChecked(), **kw); t, y, lab = curve(res, self.project, spec)
         except Exception as e:
             self._msg(f"Cannot plot: {e}"); return
         self.project.scene.curves.append(spec); self.curves.append((lab, t, y)); self._replot()
@@ -934,16 +935,19 @@ class MainWindow(W.QMainWindow):
         self._replot()
 
     def _replot(self):
+        if self.ax2 is not None: self.ax2.remove(); self.ax2 = None
         self.ax.clear(); self._style_ax()
         k = self.against.currentIndex(); self.against.clear(); self.against.addItems(["Time (s)", "Frame number"] + [c[0] for c in self.curves]); self.against.setCurrentIndex(k if 0 <= k < self.against.count() else 0); k = self.against.currentIndex()
-        X = lambda t: t if k == 0 else np.arange(len(t)) if k == 1 else np.asarray(self.curves[k - 2][2], float); self._style_ax(); st = self._plot_style(); self._x = X(self.curves[0][1]) if self.curves else None; self._dots = []
+        X = lambda t: t if k == 0 else np.arange(len(t)) if k == 1 else np.asarray(self.curves[k - 2][2], float); self._style_ax(); st = self._plot_style(); self._x = X(self.curves[0][1]) if self.curves else None; self._dots = []; right = [bool(s.get("right")) for s in self.project.scene.curves] if self.project else []; per = {}
+        if any(r and n != k - 2 for n, r in enumerate(right[:len(self.curves)])): self.ax2 = self.ax.twinx(); plotstyle.style(self.fig, self.ax2, st, right=True)
         for n, (lab, t, y) in enumerate(self.curves):
             if n == k - 2: continue                                 # the curve on the horizontal axis
-            l, = self.ax.plot(X(t), y, label=lab, lw=st["width"]); self._dots.append((self.ax.plot([], [], "o", ms=6, color=l.get_color())[0], np.asarray(y, float)))
-        ys = np.concatenate([y[np.isfinite(y)] for _, y in self._dots]) if self._dots else np.zeros(0)
-        if len(ys) and np.ptp(ys) < 1e-9 * np.abs(ys).max(): m = ys.mean(); self.ax.set_ylim(m - 0.1 * abs(m), m + 0.1 * abs(m))        # constant: do not magnify round-off
+            ax = self.ax2 if self.ax2 is not None and right[n] else self.ax; col = f"C{len(self._dots) % 10}"; ax.plot(X(t), y, label=lab, lw=st["width"], color=col); self._dots.append((ax.plot([], [], "o", ms=6, color=col)[0], np.asarray(y, float))); per.setdefault(ax, []).append(self._dots[-1][1])
+        for ax, l in per.items():
+            ys = np.concatenate([y[np.isfinite(y)] for y in l])
+            if len(ys) and np.ptp(ys) < 1e-9 * np.abs(ys).max(): m = ys.mean(); ax.set_ylim(m - 0.1 * abs(m), m + 0.1 * abs(m))        # constant: do not magnify round-off
         self._cursor = self.ax.axvline(0, color=plotstyle.THEMES[st["theme"]]["cursor"], lw=1, visible=st["marker"]) if self.curves else None
-        [d.set_visible(st["marker"]) for d in self.ax.lines if d.get_marker() == "o"]; plotstyle.finish(self.ax, st)
+        [d.set_visible(st["marker"]) for d, _ in self._dots]; plotstyle.finish(self.ax, st, self.ax2)
         self._move_cursor(); self.fig.tight_layout(); self.canvas.draw_idle()
 
     def _move_cursor(self):

@@ -259,7 +259,7 @@ class SettingsDialog(W.QDialog):
     def __init__(self, parent, s):
         super().__init__(parent); self.setWindowTitle("Study settings"); self.setObjectName("SettingsDialog"); f = W.QFormLayout(self); self.old = s
         self.acc = W.QComboBox(); self.acc.setObjectName("set_accuracy"); self.acc.addItems(list(ACCURACY)); self.acc.setCurrentText(s["accuracy"]); self.mesh = _spin(0.001, 10, s["mesh_tol"], 3, " mm"); self.mesh.setObjectName("set_mesh")
-        self.live = W.QCheckBox("Show the motion while it is calculated"); self.live.setObjectName("set_live"); self.live.setChecked(s["live"]); f.addRow("Accuracy", self.acc); f.addRow("Contact shapes within", self.mesh); self.precise = W.QCheckBox("Precise contact on the true curved surfaces (rigid contact only, slower)"); self.precise.setObjectName("set_precise"); self.precise.setChecked(bool(s.get("precise"))); f.addRow("", self.precise); f.addRow("", self.live)
+        self.live = W.QCheckBox("Show the motion while it is calculated"); self.live.setObjectName("set_live"); self.live.setChecked(s["live"]); f.addRow("Accuracy", self.acc); f.addRow("Contact shapes within", self.mesh); self.precise = W.QCheckBox("Precise contact on the true curved surfaces (slower)"); self.precise.setObjectName("set_precise"); self.precise.setChecked(bool(s.get("precise"))); f.addRow("", self.precise); f.addRow("", self.live)
         n = W.QLabel("High and very high tighten the error limits 10 and 100 times; rigid contact takes steps 2 and 4 times shorter. Contact uses triangles; this is how far they may lie from curved faces. Smaller values take longer."); n.setWordWrap(True); f.addRow(n)
         f.addRow(W.QLabel("<b>Units of plots, sensors and the CSV file</b>")); self.u = {}
         for k, v in CHOICES.items(): c = W.QComboBox(); c.setObjectName("set_" + k.replace(" ", "_")); c.addItems(v); c.setCurrentText(s["units"][k]); f.addRow(k.capitalize(), c); self.u[k] = c
@@ -272,21 +272,24 @@ class SettingsDialog(W.QDialog):
 
 class PlotDialog(W.QDialog):
     """Plot properties: titles, ranges, text size, grid, legend, curves, numbers, colours."""
-    def __init__(self, parent, p, now):
-        """p: plotstyle.PLOT values; now: [x0, x1, y0, y1] shown at the moment."""
+    def __init__(self, parent, p, now, curves=()):
+        """p: plotstyle.PLOT values; now: [x0, x1, y0, y1, right y0, y1] shown at the moment; curves: [(label, on the right-hand axis)]."""
         super().__init__(parent); self.setWindowTitle("Plot properties"); self.setObjectName("PlotDialog"); f = W.QFormLayout(self); E = lambda k: self._named(W.QLineEdit(p[k]), k)
         def C(k, v): c = self._named(W.QComboBox(), k); c.addItems(v); c.setCurrentText(p[k]); return c
         self.title, self.xl, self.yl = E("title"), E("xlabel"), E("ylabel"); self.xl.setPlaceholderText("as chosen under 'Plot against'"); [f.addRow(a, w) for a, w in (("Title", self.title), ("Horizontal axis title", self.xl), ("Vertical axis title", self.yl))]; self.lim = {}
-        for k, lab, d in (("xlim", "Set the horizontal range", now[:2]), ("ylim", "Set the vertical range", now[2:])):
+        for k, lab, d in (("xlim", "Set the horizontal range", now[:2]), ("ylim", "Set the vertical range", now[2:4]), ("ylim2", "Set the range of the right-hand axis", now[4:])):
             b = self._named(W.QCheckBox(lab), k); v = p[k] or d; s = [self._named(_spin(-1e15, 1e15, x, 6), f"{k}{n}") for n, x in enumerate(v)]; h = W.QWidget(); l = W.QHBoxLayout(h); l.setContentsMargins(0, 0, 0, 0); [l.addWidget(x) for x in s]
             b.setChecked(p[k] is not None); h.setEnabled(b.isChecked()); b.toggled.connect(h.setEnabled); f.addRow(b); f.addRow("from, to", h); self.lim[k] = (b, s)
         self.size, self.width, self.dec = self._named(_spin(4, 40, p["size"], 1, " pt"), "size"), self._named(_spin(0.2, 20, p["width"], 1, " pt"), "width"), self._named(_spin(0, 12, p["decimals"], 0), "decimals")
         self.legend, self.numbers, self.theme = C("legend", plotstyle.LEGENDS), C("numbers", plotstyle.NUMBERS), C("theme", list(plotstyle.THEMES)); self.grid, self.marker = (self._named(W.QCheckBox(t), k) for t, k in (("Grid lines", "grid"), ("Mark the time shown in the 3D view", "marker"))); self.grid.setChecked(p["grid"]); self.marker.setChecked(p["marker"])
-        for lab, w in (("Text size", self.size), ("Curve thickness", self.width), ("Legend", self.legend), ("Numbers on the axes", self.numbers), ("Decimals", self.dec), ("Background", self.theme), ("", self.grid), ("", self.marker)): f.addRow(lab, w)
+        self.font_ = C("font", plotstyle.fonts()); self.yl2 = E("ylabel2"); self.cv = self._named(W.QListWidget(), "curves"); self.cv.setMaximumHeight(90)
+        for t, r in curves: i = W.QListWidgetItem(t); i.setFlags(QtCore.Qt.ItemIsEnabled | QtCore.Qt.ItemIsUserCheckable); i.setCheckState(QtCore.Qt.Checked if r else QtCore.Qt.Unchecked); self.cv.addItem(i)
+        for lab, w in (("On the right-hand axis", self.cv), ("Right-hand axis title", self.yl2), ("Font", self.font_), ("Text size", self.size), ("Curve thickness", self.width), ("Legend", self.legend), ("Numbers on the axes", self.numbers), ("Decimals", self.dec), ("Background", self.theme), ("", self.grid), ("", self.marker)): f.addRow(lab, w)
         self.form = f; self.numbers.currentTextChanged.connect(self._show); self.keep = self._named(W.QCheckBox("Use as defaults for new studies (without titles and ranges)"), "default"); f.addRow("", self.keep)
         n = W.QLabel("Colour, line style and markers of single curves: button with the zigzag arrow above the plot."); n.setWordWrap(True); f.addRow(n); _buttons(self, f); self._show()
 
     def _named(self, w, n): w.setObjectName("pp_" + n); return w
+    def right(self): return [self.cv.item(k).checkState() == QtCore.Qt.Checked for k in range(self.cv.count())]
     def _show(self, *_): self.form.setRowVisible(self.dec, self.numbers.currentText() != "automatic")
 
     def _ok(self):
@@ -295,7 +298,7 @@ class PlotDialog(W.QDialog):
 
     def result(self):
         r = {k: [x.value() for x in s] if b.isChecked() else None for k, (b, s) in self.lim.items()}
-        return dict(title=self.title.text(), xlabel=self.xl.text(), ylabel=self.yl.text(), **r, size=self.size.value(), width=self.width.value(), decimals=int(self.dec.value()), legend=self.legend.currentText(), numbers=self.numbers.currentText(), theme=self.theme.currentText(), grid=self.grid.isChecked(), marker=self.marker.isChecked())
+        return dict(title=self.title.text(), xlabel=self.xl.text(), ylabel=self.yl.text(), ylabel2=self.yl2.text(), font=self.font_.currentText(), **r, size=self.size.value(), width=self.width.value(), decimals=int(self.dec.value()), legend=self.legend.currentText(), numbers=self.numbers.currentText(), theme=self.theme.currentText(), grid=self.grid.isChecked(), marker=self.marker.isChecked())
 
 
 class EventChart(W.QDialog):
