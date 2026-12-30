@@ -74,7 +74,7 @@ class MainWindow(W.QMainWindow):
         self.setWindowTitle("Motion Analysis"); self.resize(1500, 900); self.setStyleSheet(DARK)
         self.engine = engine or NativeEngine()
         self.project: Project | None = None
-        self.actors: dict[str, object] = {}
+        self.actors: dict[str, object] = {}; self.edges: dict[str, object] = {}
         self.pick_cb = None
         self._press = None
         self.frame = 0; self.worker = None; self.curves = []
@@ -86,6 +86,19 @@ class MainWindow(W.QMainWindow):
         self._update_actions()
 
     # ------------------------------------------------------------------ UI
+    def _place(self, n, M):
+        """Part n and its CAD edges."""
+        self.actors[n].user_matrix = M
+        if n in self.edges: self.edges[n].user_matrix = M
+
+    def _fade(self, n, x):
+        self.actors[n].prop.opacity = x
+        if n in self.edges: self.edges[n].prop.opacity = x
+
+    def show_edges(self, on):
+        for a in self.edges.values(): a.SetVisibility(bool(on))
+        self.plotter.render()
+
     def _act(self, tb, text, slot, name, tip=""):
         a = QtGui.QAction(text, self); a.setObjectName(name); a.setToolTip(tip or text); a.triggered.connect(slot)
         tb.addAction(a); self.menu_actions.append(a); return a
@@ -125,6 +138,7 @@ class MainWindow(W.QMainWindow):
         self.a_play = self._act(tb, "Play", self.toggle_play, "act_play")
         self.a_vec = self._act(tb, "Show arrows", self.toggle_vectors, "act_vectors", "Show or hide the arrows chosen under Arrow types"); self.a_vec.setCheckable(True)
         self.a_arrows = self._act(tb, "Arrow types", self.choose_arrows, "act_arrows", "Forces, moments, velocities and more")
+        self.a_edges = self._act(tb, "Show edges", self.show_edges, "act_edges", "Show or hide the CAD edges of the parts"); self.a_edges.setCheckable(True); self.a_edges.setChecked(True)
         self.a_sensor = self._act(tb, "Add sensor", self.add_sensor, "act_add_sensor", "Largest value, average and more of a plotted curve, with an alert")
         self.a_plot = self._act(tb, "Plots", lambda: self.plot_dock.setVisible(True), "act_plots")
         tb = bar("Tools")
@@ -380,12 +394,17 @@ class MainWindow(W.QMainWindow):
         self.statusBar().showMessage(f"{len(pr.scene.parts)} parts loaded", 5000)
 
     def _show_geometry(self):
-        self.plotter.clear(); self.plotter.add_axes(); self.actors = {}; self.sel_actor = None
+        self.plotter.clear(); self.plotter.add_axes(); self.actors = {}; self.edges = {}; self.sel_actor = None
         for k, g in enumerate(self.project.geoms):
             faces = np.hstack([np.full((len(g.tris), 1), 3), g.tris]).ravel()
             mesh = pv.PolyData(g.verts, faces)
             col = g.color if g.color else PALETTE[k % len(PALETTE)]
             self.actors[g.name] = self.plotter.add_mesh(mesh, color=col, smooth_shading=False, show_edges=False, name=f"part_{g.name}")
+            if g.edges:
+                n = np.cumsum([0] + [len(e) for e in g.edges]); L = pv.PolyData(np.vstack(g.edges), lines=np.concatenate([np.r_[len(e), np.arange(a, a + len(e))] for a, e in zip(n, g.edges)]))
+                dark = np.dot(pv.Color(col).float_rgb, (.299, .587, .114)) < 0.25        # light lines on dark parts
+                a = self.edges[g.name] = self.plotter.add_mesh(L, color="#737a84" if dark else "#0c0d0f", line_width=1.6, lighting=False, name=f"edges_{g.name}", pickable=False, reset_camera=False)
+                a.mapper.SetResolveCoincidentTopologyToPolygonOffset(); a.mapper.SetRelativeCoincidentTopologyLineOffsetParameters(-2, -2); a.SetVisibility(self.a_edges.isChecked())
         self.plotter.view_isometric(); self.plotter.reset_camera()
         QtCore.QTimer.singleShot(0, lambda: (self.plotter.reset_camera(), self.plotter.camera.Zoom(1.5), self.plotter.render()))
         self.info.setText(f"{self.project.scene.step_path.replace(chr(92), '/').rsplit('/', 1)[-1]}\n{len(self.actors)} parts")
@@ -487,8 +506,8 @@ class MainWindow(W.QMainWindow):
         it = self.tree.currentItem()
         if not it or not self.project: return
         d = it.data(0, QtCore.Qt.UserRole)
-        for n, a in self.actors.items():
-            a.GetProperty().SetOpacity(1.0 if not d or d[0] != "part" or d[1] == n else 0.35)
+        for n in self.actors:
+            self._fade(n, 1.0 if not d or d[0] != "part" or d[1] == n else 0.35)
         self.plotter.render()
 
     # ------------------------------------------------------------------ editing
@@ -622,7 +641,7 @@ class MainWindow(W.QMainWindow):
 
     def _show_overlap(self, h):
         self.plotter.remove_actor("overlap", render=False)
-        for a in self.actors.values(): a.prop.opacity = 1.0 if h is None else 0.15
+        for n in self.actors: self._fade(n, 1.0 if h is None else 0.15)
         if h is not None:
             self.set_frame(h["frame"]); m = pv.PolyData(h["verts"], np.column_stack([np.full(len(h["faces"]), 3), h["faces"]]).ravel())
             self.plotter.add_mesh(m, color="#ff3b30", name="overlap", lighting=False, opacity=0.99, reset_camera=False, pickable=False)
@@ -790,7 +809,7 @@ class MainWindow(W.QMainWindow):
 
     def _show_poses(self, P):
         if self.worker is None: return                          # a late message; the results are already on screen
-        for n, m in P.items(): self.actors[n].user_matrix = m
+        for n, m in P.items(): self._place(n, m)
         for n, p in self.path_on.items():
             if p in P: self.paths[n].user_matrix = P[p]
         for n in [a for a in list(self.plotter.actors) if str(a).startswith("rvec_")]: self.plotter.remove_actor(n, render=False)
@@ -806,7 +825,7 @@ class MainWindow(W.QMainWindow):
     def _back(self):
         """Parts to where the results on screen (or the start pose) have them."""
         if self.project.result is not None: self.set_frame(self.frame); return
-        for a in list(self.actors.values()) + list(self.paths.values()): a.user_matrix = np.eye(4)
+        for a in list(self.actors.values()) + list(self.edges.values()) + list(self.paths.values()): a.user_matrix = np.eye(4)
         self.plotter.render()
 
     def _solved(self, res):
@@ -828,7 +847,7 @@ class MainWindow(W.QMainWindow):
         for p in self.project.scene.parts:
             i = res.body(p.name); A = quat_to_mat(res.q[k, i]); r0 = res.r[0, i]
             M = np.eye(4); M[:3, :3] = A; M[:3, 3] = res.r[k, i] - A @ r0
-            self.actors[p.name].user_matrix = M; now[p.name] = M
+            self._place(p.name, M); now[p.name] = M
             for n, on in self.path_on.items():
                 if on == p.name: self.paths[n].user_matrix = M
         self._move_springs(now); self.time_lbl.setText(f"t = {res.t[k]:.3f} s")

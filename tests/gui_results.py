@@ -16,6 +16,9 @@ def main():
     run_dialog(pin, lambda: tool(win, "act_add_joint")); sc.part("rod").fixed = sc.part("piston").fixed = True
     type_into(win.t_end, "0.8"); type_into(win.dt, "0.01"); tool(win, "act_solve")
     check(wait(lambda: win.project.result is not None or win.errors, 60) and not win.errors, f"solved {win.errors}"); r = win.project.result; add = win.findChild(W.QPushButton, "plot_add"); turn = 180 * r.t
+    e = win.edges; b = win.a_edges; bw = next(t.widgetForAction(b) for t in win.findChildren(W.QToolBar) if b in t.actions()); win.set_frame(len(r.t) // 3); same = all(np.allclose(e[n].user_matrix, win.actors[n].user_matrix) for n in e)
+    check(len(e) == len(win.actors) and same and any(not np.allclose(a.user_matrix, np.eye(4)) for a in e.values()), "CAD edges of every part move with it"); check(all(a.GetVisibility() for a in e.values()) and b.isChecked(), "edges shown from the start"); shot(win, "r_edges")
+    click(bw); check(not any(a.GetVisibility() for a in e.values()), "button hides the edges"); click(bw); check(all(a.GetVisibility() for a in e.values()), "and shows them again"); win.set_frame(0)
     def curve(cat, item, target, comp=None):
         choose(win.cat, cat); choose(win.item, item); choose(win.target, target)
         if comp: choose(win.comp, comp)

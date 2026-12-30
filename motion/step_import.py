@@ -9,10 +9,13 @@ from dataclasses import dataclass, field
 
 import numpy as np
 import cadquery as cq
+from OCP.BRep import BRep_Tool
 from OCP.BRepAdaptor import BRepAdaptor_Surface
 from OCP.BRepGProp import BRepGProp
 from OCP.GeomAbs import GeomAbs_Cylinder, GeomAbs_Plane
+from OCP.BRepTools import BRepTools
 from OCP.GProp import GProp_GProps
+from OCP.TopLoc import TopLoc_Location
 
 MM = 1e-3
 
@@ -37,12 +40,51 @@ class PartGeom:
     inertia_unit_density: np.ndarray   # (3,3) kg m^2 for density 1 kg/m^3, global axes, about com
     color: tuple | None = None
     shape: object = None           # OpenCascade shape at the assembly pose (mm)
+    edges: list = field(default_factory=list)      # CAD edges for the display: arrays (n,3) world, m, on the triangles of the faces
 
     def collision_mesh(self, tol_mm=0.02, angle=0.1):
         """Finer closed mesh for contact: (vertices in m, triangles)."""
-        v, t = self.shape.tessellate(tol_mm, angle)
         from .contact import joined
-        m = joined(np.array([(p.x, p.y, p.z) for p in v]) * MM, t); return np.array(m.vertices, float), np.array(m.faces, int)
+        def make(): v, t = self.shape.tessellate(tol_mm, angle); return joined(np.array([(p.x, p.y, p.z) for p in v]) * MM, t)
+        m = make()
+        if not m.is_watertight: BRepTools.Clean_s(self.shape.wrapped); m = make()          # triangles left from the display, made face by face, need not fit together
+        v, f = np.array(m.vertices, float), np.array(m.faces, int); return (v, f) if m.is_watertight else self._closed(v, f)
+
+    def _closed(self, v, f):
+        """Joins corners along open edges, for CAD surfaces that do not quite meet: up to 0.1 mm, and only if the volume stays that of the CAD part."""
+        import manifold3d
+        for gap in (1e-5, 3e-5, 1e-4):
+            try: s = manifold3d.Manifold(manifold3d.Mesh64(v, f.astype(np.uint64)).merge(gap))
+            except manifold3d.ManifoldError: continue
+            if s.status() == manifold3d.Error.NoError and not s.is_empty() and abs(s.volume() / self.volume - 1) < 0.01: x = s.to_mesh64(); return np.array(x.vert_properties, float)[:, :3], np.array(x.tri_verts, int)
+        return v, f
+
+
+def _smooth_join(a, b):
+    """Two faces of one plane or cylinder: the line between them is only where the CAD program divided the surface."""
+    if a.kind != b.kind or a.kind == "other" or abs(a.axis @ b.axis) < 1 - 1e-9: return False
+    d = b.point - a.point
+    return abs(d @ a.axis) < 1e-8 if a.kind == "plane" else abs(a.radius - b.radius) < 1e-9 and np.linalg.norm(d - (d @ a.axis) * a.axis) < 1e-8
+
+
+def edge_lines(shape, infos):
+    """The edges a person sees: polylines through the corners of the display triangles, so that they lie on the shown surface. Left out: the seam of
+    a closed surface and lines inside one plane or cylinder. infos: FaceInfo of every face, or None for a face without triangles."""
+    seen = {}
+    for face, info in zip(shape.Faces(), infos):
+        loc = TopLoc_Location(); tri = BRep_Tool.Triangulation_s(face.wrapped, loc)
+        if tri is None: continue
+        T = loc.Transformation()
+        for e in face.Edges():
+            if BRep_Tool.Degenerated_s(e.wrapped) or BRep_Tool.IsClosed_s(e.wrapped, face.wrapped): continue
+            old = next((x for x in seen.setdefault(e.hashCode(), []) if x[0].isSame(e)), None)
+            if old is not None:
+                if info is not None and old[1] is not None and _smooth_join(old[1], info): old[2] = None
+                continue
+            poly = BRep_Tool.PolygonOnTriangulation_s(e.wrapped, tri, loc); pts = None
+            if poly is not None: pts = np.array([(p.X(), p.Y(), p.Z()) for p in (tri.Node(poly.Node(k)).Transformed(T) for k in range(1, poly.NbNodes() + 1))]) * MM
+            seen[e.hashCode()].append([e, info, pts])
+    return [p for l in seen.values() for _, _, p in l if p is not None and len(p) > 1]
 
 
 def edge_path(shape, point, step_mm=0.5, corner_deg=2.0):
@@ -148,7 +190,7 @@ def import_step(path: str, tol_mm: float = 0.2) -> list[PartGeom]:
     parts = []
     for name, obj, L, col in leaves:
         shape = obj.moved(L) if L is not None else obj
-        verts, tris, tf, faces = [], [], [], []
+        verts, tris, tf, faces, infos = [], [], [], [], []
         off = 0
         solids = shape.Solids() or []
         if not solids:
@@ -156,11 +198,11 @@ def import_step(path: str, tol_mm: float = 0.2) -> list[PartGeom]:
         for fi, f in enumerate(shape.Faces()):
             v, t = f.tessellate(tol_mm, 0.3)
             if not t:
-                continue
+                infos.append(None); continue
             verts.extend([(p.x, p.y, p.z) for p in v])
             tris.extend([(a + off, b + off, c + off) for a, b, c in t])
             tf.extend([len(faces)] * len(t))
-            faces.append(_face_info(f))
+            faces.append(_face_info(f)); infos.append(faces[-1])
             off += len(v)
         vol, com, I = _mass_props(shape)
         c = None
@@ -170,5 +212,5 @@ def import_step(path: str, tol_mm: float = 0.2) -> list[PartGeom]:
             except Exception:
                 c = None
         parts.append(PartGeom(name or f"Part {len(parts)+1}", np.array(verts) * MM, np.array(tris, int),
-                              np.array(tf, int), faces, vol, com, I, c, shape))
+                              np.array(tf, int), faces, vol, com, I, c, shape, edge_lines(shape, infos)))
     return parts

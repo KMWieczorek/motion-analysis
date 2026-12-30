@@ -150,6 +150,7 @@ acceleration can be seen from another part: that observer turns with the part, a
 start pose. Own choices where the help gives no formula: Rodrigues parameters = axis x tan(angle / 2); projection angle = angle of the part's next axis seen along the chosen axis;
 the third point of a 3-point angle is its corner; radial velocity is along the line from the reference point. Plot properties: titles, ranges, text size, grid, legend, curve thickness,
 number format, dark or light background, time mark; colour and line style of single curves with the button above the plot. Font choice; every curve can be put on a second vertical axis on the right, with its own title and range.
+CAD edges are drawn on every part and move with it ("Show edges" hides them); seams of round surfaces are left out.
 Sensors watch one curve: largest, smallest, average, root mean square, last value or value at a time (average and root mean square are over time, trapezoid rule between output steps),
 with an alert above, below, between or not between limits. Arrows: reaction force and moment, contact force, displacement, velocity, acceleration, angular velocity; each kind has its own scale.
 Plots against time, frame number or another curve. Own coordinate systems, fixed or moving with a part, give the components of positions, velocities, accelerations, momentum and forces;
