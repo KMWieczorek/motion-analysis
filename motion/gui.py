@@ -20,6 +20,7 @@ from . import coil, crashlog, library
 from .core import quat_to_mat
 from .dialogs import EventChart, LibraryDialog, SettingsDialog, ArrowDialog, CsysDialog, SensorDialog, JointDialog, CouplingDialog, BushingDialog, SpringDialog, ForceDialog, ContactDialog, GravityDialog, GroupDialog, PartDialog, EventDialog, CollisionDialog
 from .engine import NativeEngine, Engine
+from .adams import export_adams
 from .loads import export_loads
 from .project import Project
 from .step_import import edge_path, outline
@@ -120,6 +121,7 @@ class MainWindow(W.QMainWindow):
         self.a_coll = self._act(tb, "Collision check", self.check_collisions, "act_collisions", "Find overlaps between parts over the solved motion")
         self.a_csv = self._act(tb, "Export CSV", self.export_csv, "act_csv")
         self.a_loads = self._act(tb, "Export loads (FEA)", self.export_loads, "act_loads", "Forces, moments, points and inertia loads of every part over time")
+        self.a_adams = self._act(tb, "Export ADAMS", self.export_adams, "act_adams", "Dataset (.adm) and command file (.acf) for Adams/Solver")
 
         self.plotter = QtInteractor(self); self.plotter.set_background("#1b1c1f")
         self.plotter.add_axes()
@@ -217,7 +219,7 @@ class MainWindow(W.QMainWindow):
 
     def _update_actions(self):
         has = self.project is not None
-        for a in (self.a_save, self.a_joint, self.a_coup, self.a_spring, self.a_force, self.a_contact, self.a_event, self.a_group, self.a_csys, self.a_chart, self.a_set, self.a_lib, self.a_grav, self.a_dof, self.a_solve): a.setEnabled(has)
+        for a in (self.a_save, self.a_joint, self.a_coup, self.a_spring, self.a_force, self.a_contact, self.a_event, self.a_group, self.a_csys, self.a_chart, self.a_set, self.a_lib, self.a_adams, self.a_grav, self.a_dof, self.a_solve): a.setEnabled(has)
         res = has and self.project.result is not None
         for a in (self.a_play, self.a_vec, self.a_arrows, self.a_sensor, self.a_coll, self.a_csv, self.a_loads): a.setEnabled(res)
         self.slider.setEnabled(res)
@@ -953,6 +955,14 @@ class MainWindow(W.QMainWindow):
         try: d = export_loads(path, res, self.project.scene)
         except Exception as e: self._msg(f"Could not export loads: {e}"); return
         self.statusBar().showMessage(f"Loads written: {len(d['parts'])} parts, {len(d['time'])} time steps, {len(d['impacts'])} impacts")
+
+    def export_adams(self, checked=False, path=None):
+        if path is None: path, _ = W.QFileDialog.getSaveFileName(self, "Export to Adams", "study.adm", "Adams/Solver dataset (*.adm)")
+        if not path: return
+        sc = self.project.scene; sc.t_end, sc.dt = self.t_end.value(), self.dt.value(); sc.flex_mode = FLEX[self.flex.currentIndex()]
+        try: out = export_adams(path, sc)
+        except Exception as e: self._msg(f"Could not export to Adams: {e}"); return
+        self.analysis.setText("Written for Adams (not checked with Adams itself).\n" + ("Left out or changed:\n" + "\n".join("- " + x for x in out) if out else "Nothing was left out.")); self.statusBar().showMessage(f"Written: {path} and its command file (.acf)")
 
     def save_csv(self, path):
         t = self.curves[0][1]

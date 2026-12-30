@@ -174,7 +174,7 @@ Built: "Export loads (FEA)" writes all loads of every part over time, format in 
 | Interference detection over time between selected components | R+ | `t_detecting_interference_motion` | **Built** |
 | Event-based motion: tasks with triggers (interference sensor, proximity, dimension, previous task start/finish, time) and actions (start/stop/change motor, force, torque, servo; stop motion; suppress mate) | R | `c_event_based_motion_*`, `c_task_*` (needs SolidWorks Simulation Professional) | **Built** |
 | Reflected load mass and inertia (motor sizing) | R | `c_reflected_load_*` | **Built** (own definition, see above) |
-| Export to ADAMS (.adm plus geometry) | R+ | `t_exportingtoadams_motion` | **Not built** |
+| Export to ADAMS (.adm plus geometry) | R+ | `t_exportingtoadams_motion` | **Partly**: `.adm` and `.acf` with parts, joints, motors, gears, springs and forces; contacts, cams, paths, friction, limits and events are left out and named; no geometry files; not tried in Adams itself (see ADAMS.md) |
 | Load transfer to finite element stress analysis (stress, deformation, factor of safety; export of loads at a time to SOLIDWORKS Simulation) | X | `c_stress_analysis_motion`. Here: could export loads to the existing FEA app; flexible bodies are not rigid body dynamics | Loads export **built** (LOADS_FORMAT.md); stress is the FEA app's task |
 | Animation output (AVI, motion blur, camera, solar, exploded views, rotate model) | X | `c_Animation*`, `HIDD_SAVEANIMATION` | Outside; playback in the window only |
 | Motion along a path via path mate | R+ | see section 3 | **Built** |
