@@ -3,6 +3,7 @@
 cd "$(dirname "$0")/.."
 export MOTION_SETTINGS=_shots/no_defaults.json      # the own defaults of the user must not change the tests
 export MOTION_LIBRARY=_shots/library
+export MOTION_SEGMENTS=_shots/no_segments.txt
 busy() { powershell -NoProfile -Command "@(Get-CimInstance Win32_Process -Filter \"Name like 'python%'\" | Where-Object { \$_.CommandLine -match 'tests[\\\\/]|pytest|gui_' }).Count" | tr -d '\r'; }
 for g in "$@"; do
   n=0; while [ "$(busy)" != "0" ]; do n=$((n + 1)); [ $n -ge 12 ] && { echo "$g NOT RUN: another test is running"; continue 2; }; sleep 5; done

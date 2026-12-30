@@ -78,16 +78,22 @@ SEGMENTS = {
 
 
 class Segments(Function):
-    """Piecewise profile: starts at (x0, y0); rows = [end x, value at end, type]. Holds the end values outside."""
-    def __init__(self, rows, x0=0.0, y0=0.0):
+    """Piecewise profile: starts at (x0, y0); rows = [end x, value at end, type]. Holds the end values outside.
+    types: {name: definition} of own shapes (segtypes.py), chosen as "name (User)"; unit: unit of the values these see."""
+    def __init__(self, rows, x0=0.0, y0=0.0, types=None, unit=1.0):
         self.x = np.array([x0] + [r[0] for r in rows], float); self.y = np.array([y0] + [r[1] for r in rows], float)
         if not len(rows) or np.any(np.diff(self.x) <= 0): raise ValueError("segments: every segment must end later than it starts")
-        for r in rows:
-            if r[2] not in SEGMENTS: raise ValueError(f"unknown segment type '{r[2]}'")
-        self.s = [SEGMENTS[r[2]] for r in rows]
+        self.s = []
+        for k, r in enumerate(rows):
+            if r[2] in SEGMENTS: self.s.append(SEGMENTS[r[2]]); continue
+            from .segtypes import USER, UserShape
+            n = r[2].removesuffix(USER)
+            if n == r[2] or n not in (types or {}): raise ValueError(f"unknown segment type '{r[2]}'")
+            self.s.append(UserShape(n, types[n], self.x[k], self.y[k], self.x[k + 1], self.y[k + 1], unit))
     def _at(self, t, n):
         if t < self.x[0] or t > self.x[-1]: return 0.0 if n else float(self.y[0] if t < self.x[0] else self.y[-1])
         k = min(max(int(np.searchsorted(self.x, t, side="right")) - 1, 0), len(self.s) - 1); L = self.x[k + 1] - self.x[k]; d = self.y[k + 1] - self.y[k]
+        if not isinstance(self.s[k], tuple): return self.s[k].at(t, n)
         return float((self.y[k] if n == 0 else 0.0) + d * self.s[k][n]((t - self.x[k]) / L) / L**n)
     def value(self, t): return self._at(t, 0)
     def d1(self, t): return self._at(t, 1)

@@ -21,7 +21,7 @@ from . import materials
 from .expressions import FUNCTIONS, UNITS
 from .path import Path
 from .curves import common_plane
-from . import coil, library, plotstyle
+from . import coil, library, plotstyle, segtypes
 from .quantities import ALERTS, CHOICES, SENSOR_VALUES
 from .scene import ACCURACY, CsysDef, SensorDef, LIMITS, LINEAR, load_function, save_function, EventDef, GroupDef, JointDef, MotorDef, ForceDef, CouplingDef, GROUND, JOINT_KINDS, MOTOR_JOINTS, COUPLING_KINDS, BUSHING, MOTOR_KINDS, QUANTITIES, FORCE_PROFILES, force_function
 
@@ -359,23 +359,83 @@ class SegmentTable(W.QWidget):
         self.t = W.QTableWidget(0, 3); self.t.setObjectName(name); self.t.setHorizontalHeaderLabels(["End", "Value", "Shape"]); self.t.verticalHeader().hide()
         self.t.horizontalHeader().setSectionResizeMode(2, W.QHeaderView.Stretch); self.t.setColumnWidth(0, 150); self.t.setColumnWidth(1, 170); self.t.setMinimumWidth(520); self.t.setFixedHeight(150); v.addWidget(self.t)
         b = W.QHBoxLayout(); v.addLayout(b); self.add = W.QPushButton("Add segment"); self.rem = W.QPushButton("Remove last segment"); b.addWidget(self.add); b.addWidget(self.rem)
+        self.own = W.QPushButton("Own shapes…"); self.own.setObjectName(name + "_own"); self.own.clicked.connect(self._own); b.addWidget(self.own); self.types = {}; self.kept = {}; self._read()
         self.add.clicked.connect(lambda: self.row()); self.rem.clicked.connect(lambda: self.t.setRowCount(max(1, self.t.rowCount() - 1))); self.row()
 
     def row(self, x=None, y=0.0, kind="Cubic"):
         k = self.t.rowCount(); x = x if x is not None else (self.t.cellWidget(k - 1, 0).value() if k else 0.0) + 1.0; self.t.insertRow(k)
-        c = W.QComboBox(); c.addItems(list(SEGMENTS)); c.setCurrentText(kind)
+        c = W.QComboBox(); self._fill(c, kind)
         for j, w in enumerate((_spin(val=x), _spin(val=y), c)):
             self.t.setCellWidget(k, j, w); (w.currentTextChanged if w is c else w.valueChanged).connect(self._emit)
 
     def _emit(self, *_): self.changed.emit()
 
+    def _read(self):
+        """Own shapes of the file, with those of the study where the file has none or another text of that name."""
+        try: self.types = segtypes.definitions(segtypes.load())
+        except (OSError, ValueError) as ex: self.types = {}; self.own.setToolTip(f"The file with own shapes cannot be used: {ex}")
+        self.types = {**self.types, **self.kept}
+
+    def _fill(self, c, kind):
+        c.blockSignals(True); c.clear(); c.addItems(list(SEGMENTS) + [n + segtypes.USER for n in self.types])
+        if c.findText(kind) >= 0: c.setCurrentText(kind)
+        c.blockSignals(False)
+
+    def _own(self):
+        if not SegmentTypeDialog(self.window()).exec(): return
+        used = {self.t.cellWidget(k, 2).currentText().removesuffix(segtypes.USER) for k in range(self.t.rowCount())}
+        try: new = segtypes.definitions(segtypes.load())
+        except (OSError, ValueError): new = {}
+        self.kept = {n: t for n, t in self.types.items() if n in used and n not in new}; self._read()      # what was just written counts; a removed shape stays where it is used
+        for k in range(self.t.rowCount()): c = self.t.cellWidget(k, 2); self._fill(c, c.currentText())
+        self._emit()
+
     def set(self, p, a):
+        self.kept = dict(p.get("types") or {}); self._read()
         self.x0.setValue(p.get("x0", 0.0)); self.y0.setValue(p.get("y0", 0.0) / a); self.t.setRowCount(0)
         for x, y, k in p["rows"]: self.row(x, y / a, k)
 
     def get(self, a):
         w = self.t.cellWidget
-        return dict(x0=self.x0.value(), y0=self.y0.value() * a, rows=[[w(k, 0).value(), w(k, 1).value() * a, w(k, 2).currentText()] for k in range(self.t.rowCount())])
+        p = dict(x0=self.x0.value(), y0=self.y0.value() * a, rows=[[w(k, 0).value(), w(k, 1).value() * a, w(k, 2).currentText()] for k in range(self.t.rowCount())])
+        used = [r[2].removesuffix(segtypes.USER) for r in p["rows"] if r[2] not in SEGMENTS]
+        if used: p.update(types={n: self.types[n] for n in used}, unit=a)
+        return p
+
+
+class SegmentTypeDialog(W.QDialog):
+    """The user's own segment shapes in the syntax of SegmentTypes.txt."""
+    def __init__(self, parent):
+        super().__init__(parent); self.setWindowTitle("Own segment shapes"); self.setObjectName("SegmentTypeDialog"); self.resize(720, 520); l = W.QVBoxLayout(self)
+        n = W.QLabel("Written as in the SegmentTypes.txt of SolidWorks. x, y1 and y2 are in the units of the segment table, angles in radians. The value must be y1 at x1 and y2 at x2. An empty text leaves only the standard shapes."); n.setWordWrap(True); l.addWidget(n)
+        self.text = W.QPlainTextEdit(); self.text.setObjectName("segtypes_text"); self.text.setStyleSheet("font-family: Consolas"); l.addWidget(self.text)
+        self.err = W.QLabel(); self.err.setWordWrap(True); self.err.setObjectName("segtypes_error"); l.addWidget(self.err)
+        try: self.text.setPlainText(segtypes.load())
+        except OSError as ex: self.err.setText(str(ex))
+        h = W.QHBoxLayout(); l.addLayout(h)
+        for t, name, f in (("Insert example", "segtypes_example", self.example), ("Add from a file…", "segtypes_file", lambda: self.add())):
+            b = W.QPushButton(t); b.setObjectName(name); b.setAutoDefault(False); b.clicked.connect(f); h.addWidget(b)
+        bb = W.QDialogButtonBox(W.QDialogButtonBox.Ok | W.QDialogButtonBox.Cancel); bb.accepted.connect(self._ok); bb.rejected.connect(self.reject); h.addWidget(bb); self.text.textChanged.connect(self.check); self.check()
+
+    def _more(self, t): s = self.text.toPlainText().rstrip(); self.text.setPlainText((s + "\n\n" if s else "") + t)
+    def example(self): self._more(segtypes.EXAMPLE)
+
+    def add(self, name=None):
+        if name is None: name, _ = W.QFileDialog.getOpenFileName(self, "Segment types", "", "Text (*.txt);;All files (*)")
+        if not name: return
+        try: self._more(open(name, encoding="utf-8-sig", errors="replace").read())
+        except OSError as ex: self.err.setText(f"File not usable: {ex}")
+
+    def check(self):
+        try: d = segtypes.definitions(self.text.toPlainText())
+        except ValueError as ex: self.err.setStyleSheet("color:#ff8a80"); self.err.setText(str(ex)); return False
+        self.err.setStyleSheet(""); self.err.setText(("Usable: " + ", ".join(d)) if d else "No own shapes."); return True
+
+    def _ok(self):
+        if not self.check(): return
+        try: segtypes.save(self.text.toPlainText())
+        except OSError as ex: self.err.setText(f"Not saved: {ex}"); return
+        self.accept()
 
 
 class ProfileRows:

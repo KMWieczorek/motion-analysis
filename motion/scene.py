@@ -28,7 +28,7 @@ QUANTITIES = ("displacement", "velocity", "acceleration")
 def table_function(kind, p) -> Function:
     """segments: rows [[end x, value, type]...], x0, y0. data: t, y, method. expression: text. cycle: x is the cycle angle in deg, repeated
     every cycle seconds."""
-    if kind == "segments": f = Segments(p["rows"], p.get("x0", 0.0), p.get("y0", 0.0))
+    if kind == "segments": f = Segments(p["rows"], p.get("x0", 0.0), p.get("y0", 0.0), p.get("types"), p.get("unit", 1.0))
     elif kind == "data": f = Data(p["t"], p["y"], p.get("method", "akima"))
     else: f = Expression(p["text"], "cycle" if p.get("cycle") else "t")
     return Cyclic(f, p["cycle"]) if p.get("cycle") else f

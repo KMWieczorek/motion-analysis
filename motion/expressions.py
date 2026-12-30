@@ -78,21 +78,29 @@ CONSTANTS = {"PI": sp.pi, "DTOR": sp.pi / 180, "RTOD": 180 / sp.pi, "E": sp.E}
 _OPS = {ast.Add: lambda a, b: a + b, ast.Sub: lambda a, b: a - b, ast.Mult: lambda a, b: a * b, ast.Div: lambda a, b: a / b, ast.Pow: lambda a, b: a**b}
 
 
+LIB = [{"_int": math.trunc, "_round": lambda x: math.trunc(x + math.copysign(0.5, x))}, "math"]
+
+
+def clean(s):
+    """Python spelling of the operators, and 30D as degrees."""
+    return re.sub(r"(?<![\w.])(\d+\.?\d*|\.\d+)[dD]\b", r"(\1*DTOR)", s.replace("^", "**").replace(":", ",")).strip()
+
+
 class Expression(Function):
     """f(t) with exact first and second derivatives. refs: names of the results it uses; those must be set as numbers with bind()."""
 
     def __init__(self, text, variable="t"):
-        self.text, self.refs = text, []; self.var = sp.Symbol("t", real=True); self.names = ("CYCLE",) if variable == "cycle" else ("T", "TIME")
+        self.text, self.refs = text, []; self.var = sp.Symbol("t", real=True); self.names = ("CYCLE",) if variable == "cycle" else ("T", "TIME"); self.local = {}
         def ref(m):
             n = m.group(1).strip()
             if n not in self.refs: self.refs.append(n)
             return f" REF_{self.refs.index(n)}_ "
-        s = re.sub(r"\{([^{}]*)\}", ref, text).replace("^", "**").replace(":", ","); s = re.sub(r"(?<![\w.])(\d+\.?\d*|\.\d+)[dD]\b", r"(\1*DTOR)", s).strip()
+        s = clean(re.sub(r"\{([^{}]*)\}", ref, text))
         if not s: raise ValueError("the expression is empty")
         try: tree = ast.parse(s, mode="eval").body
         except SyntaxError as ex: raise ValueError(f"the expression cannot be read near '{(ex.text or s)[max((ex.offset or 1) - 1, 0):][:15].strip()}'") from None
         self.sym = [sp.Symbol(f"r{k}", real=True) for k in range(len(self.refs))]; e = sp.sympify(self._tree(tree)); self.values = lambda S: ()
-        lib = [{"_int": math.trunc, "_round": lambda x: math.trunc(x + math.copysign(0.5, x))}, "math"]; a = [self.var, *self.sym]
+        lib = LIB; a = [self.var, *self.sym]
         self._f = sp.lambdify(a, e, lib); self._d1, self._d2 = (sp.lambdify(a, sp.diff(e, self.var, n), lib) for n in (1, 2))
 
     def _tree(self, n):
@@ -101,6 +109,7 @@ class Expression(Function):
         if isinstance(n, ast.UnaryOp) and isinstance(n.op, (ast.USub, ast.UAdd)): v = self._tree(n.operand); return -v if isinstance(n.op, ast.USub) else v
         if isinstance(n, ast.Name):
             k = n.id.upper()
+            if n.id.lower() in self.local: return self.local[n.id.lower()]
             if n.id.startswith("REF_"): return self.sym[int(n.id[4:-1])]
             if k in self.names: return self.var
             if k in CONSTANTS: return CONSTANTS[k]

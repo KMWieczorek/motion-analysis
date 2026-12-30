@@ -101,7 +101,10 @@ Built: motor and force profiles constant, oscillating / harmonic, distance, step
 acceleration; segments and data against time or cycle angle. Segment shapes: `r_segment_type_function_defs` (its "Cycloidal" has the same formula as Quarter-Cosine; a true
 cycloid is added as "Cycloid (true)"). Own choices: motion given by speed or acceleration starts at 0; step uses the cubic shape. A motor whose expression uses results follows it like a drive
 with a time constant of 1 ms and does not push on what it measures; it starts from the pose drawn and does not work together with rigid contact, joint limits, the cycle angle or events that
-change this motor (own choices, the help does not describe the method). Not built: custom segment types.
+change this motor (own choices, the help does not describe the method). 
+Own segment shapes ("Own shapes…" below the segment table) are written or read in the syntax of SegmentTypes.txt (`t_defining_custom_segment_types`): assignments and `return` with the
+functions of the expressions, five parameters as in the examples of the help (it mentions more parameters and "basic programming commands" without describing them). A shape must meet the
+values of the table at both ends. It sees the units of the table, and the study keeps the definitions it uses.
 
 Expressions follow the page of each function in the help. Where a page contradicts itself: CHEBY uses the standard recurrence (the page prints a product instead of a difference),
 AINT(-6.5) = -6 as the formula says (the example says 0), and SWEEP fades in from x0 to x0 + dx as the text says (the formula fades in from 0 to dx). Results stand in braces, for example `{hinge.angle}`,
