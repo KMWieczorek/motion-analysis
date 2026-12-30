@@ -92,7 +92,7 @@ Status: automatic handling, the warning, mate primitives and bushings (single jo
 | Linear and torsional damper: constant, exponent | R | `HIDD_DVE_SIM_DAMPERS` | **Partly**: exponents 1 to 4; negative ones are refused because the force at standstill would be infinite |
 | Spring display (coil diameter, coils, wire diameter) | R+ | UI only | **Built**: coils follow the parts during the animation; torsional springs as a flat spiral; starting sizes follow from the length (own choice) |
 | Initial velocity (linear and angular) | R | `c_displace_velocity_accel_plots` | **Built** |
-| Function Builder; expressions of time, cycle angle and results; supported functions (ABS, SIN, COS, ATAN2, BISTOP, IMPACT, IF, MAX, MIN, MOD, CHEBY, FORCOS, FORSIN, HAVSIN, ...; list read only up to MOD, remainder unread) | R | `c_Supported_Functions_SWMotion`, `r_expressions_functions_forces_motions` | **Partly**: all functions of the list, time and cycle angle for motors and forces; results (angle, travel, position, speed, distance) in force and motor expressions. Accelerations and reaction forces cannot be used in an expression |
+| Function Builder; expressions of time, cycle angle and results; supported functions (ABS, SIN, COS, ATAN2, BISTOP, IMPACT, IF, MAX, MIN, MOD, CHEBY, FORCOS, FORSIN, HAVSIN, ...; list read only up to MOD, remainder unread) | R | `c_Supported_Functions_SWMotion`, `r_expressions_functions_forces_motions` | **Built**: all functions of the list, time and cycle angle for motors and forces; results in force and motor expressions: position, angle, travel, speed, distance, acceleration, joint force and moment, motor force and power |
 | Interpolation of data profiles: Akima spline, cubic spline, linear | R | `c_interpolation_method_comparison` | **Built** |
 | Cycle settings (cycle rate or cycle time) for cycle-angle profiles | R | `HIDD_MOTION_STUDY_PROPERTIES` | **Built** |
 | Element reuse across studies | R+ | `c_motion_element_reuse` | **Built**: "Library": motors, springs, forces, gravity and contact laws as files in `~/.motion-analysis/library`; missing parts are reported and chosen again |
@@ -105,7 +105,9 @@ change this motor (own choices, the help does not describe the method). Not buil
 
 Expressions follow the page of each function in the help. Where a page contradicts itself: CHEBY uses the standard recurrence (the page prints a product instead of a difference),
 AINT(-6.5) = -6 as the formula says (the example says 0), and SWEEP fades in from x0 to x0 + dx as the text says (the formula fades in from 0 to dx). Results stand in braces, for example `{hinge.angle}`,
-in mm, mm/s, deg and deg/s. With rigid contact or joint limits the solver takes fixed steps, so a very stiff force made with IMPACT or BISTOP needs a comparison run; a note says so.
+in mm, mm/s, mm/s^2, deg, deg/s, deg/s^2, N, N m and W. Joint loads are those on part B in world axes, the moment about the joint point. An acceleration or a load depends on the force that uses it at
+the same moment; the solver finds the values that agree with each other (`motion/loop.py`) and stops with a message if there are none, for example for F = 10 N + m a. Loads that rigid parts do not determine
+(redundant joints) give a note. Contact forces and spring forces cannot be used in an expression. With rigid contact or joint limits the solver takes fixed steps, so a very stiff force made with IMPACT or BISTOP needs a comparison run; a note says so.
 
 ## 6. Contact (`c_component_contact`, `HIDD_DVE_SIM_3DCONTACT`, `c_curve_curve_*`, `t_grouping_components_contact`)
 

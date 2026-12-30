@@ -16,8 +16,7 @@ from .groups import expand, merge
 from .friction import JointFriction
 from .events import EventRunner, Switched
 from .functions import corners
-from .expressions import reader
-from .expressions import Expression
+from .expressions import LOADS, Expression, reader
 from .mates import Follower
 from .precise import Solid
 from .scene import QUANTITIES, ACCURACY, SUBSTEP, LINEAR, force_function, Scene, GROUND, MOTOR_JOINTS
@@ -162,13 +161,17 @@ class NativeEngine(Engine):
             elif c.kind == "rack": jt = M.add_rack(c.name, ja, jb, p["radius"], p.get("pressure_angle", 0.0), p.get("flip", False))
             else: jt = M.add_coupler(c.name, ja, jb, c.function())
             self.joint_map[c.name] = jt
+        M.driven = [j.name for j, _ in follow]
         for j, f in follow:                                            # after all joints, because the results may belong to any of them
             jt = self.joint_map[j.name]
             try: f.bind(lambda n: reader(n, M, self.joint_map, body, LINEAR))
             except ValueError as er: raise ValueError(f"motor on '{j.name}': {er}") from None
             d = Follower(jt.coord or (M.trans_coord(jt) if j.kind == "prismatic" else M.rot_coord(jt)), f, QUANTITIES.index(j.motor.params.get("quantity", "displacement")))
             if j.kind in ("distance", "angle"): c = jt.constraints.pop(); M.constraints = [x for x in M.constraints if x is not c]      # the mate itself gives way to its motor
-            M._layout(); d.start(M._state0()); jt.driver = d; jt.constraints.append(d); M.constraints.append(d)
+            M._layout()
+            if M.loop is None: d.start(M._state0())
+            else: M.loop.start.append(d.start)
+            jt.driver = d; jt.constraints.append(d); M.constraints.append(d)
         if follow and scene.events and any(e.action.get("target") in [j.name for j, _ in follow] for e in scene.events): raise ValueError("an event cannot change a motor that follows results")
         if not forces: return M
         M.friction = [JointFriction(self.joint_map[j.name], j.friction) for j in scene.joints if j.friction and j.friction.get("mu", 0) > 0]
@@ -299,7 +302,7 @@ class NativeEngine(Engine):
             if any(getattr(f, "refs", False) for f in M.forces): slow = f"A force uses results in its expression. This solver takes fixed steps of {h * 1e3:.3g} ms; if such a force is stiff (IMPACT, BISTOP), compare with a run without rigid contact and limits."
             res, hits, st = simulate_rigid(M, self.shapes, self.rigid, t_end, dt, h, progress, self.events, self.limits)
         elif self.contacts:                     # stiff: implicit integrator, steps short enough not to miss a contact
-            res = M.simulate_stiff(t_end, dt, rtol=1e-5 * tol, atol=1e-7 * tol, callback=cb, events=self.events, step_limit=lambda S, a, al: min(c.max_step(S, a, al) for c in self.contacts))
+            res = M.simulate_stiff(t_end, dt, rtol=1e-5 * tol, atol=1e-7 * tol, jac_step=1e-7, callback=cb, events=self.events, step_limit=lambda S, a, al: min(c.max_step(S, a, al) for c in self.contacts))
         elif M.friction and not flex:
             res = M.simulate_stiff(t_end, dt, rtol=1e-7 * tol, atol=1e-10 * tol, atol_v=1e-8, jac_step=1e-7, callback=cb, events=self.events)
         elif flex:
@@ -370,6 +373,9 @@ class NativeEngine(Engine):
         for k, (js, ps) in enumerate(sh[:T]):
             for key in js + [f"{nb[p[0]]} | {nb[p[1]]}" if len(p) == 2 else p[2] for p in ps]: out.shared.setdefault(key, np.zeros(T, bool))[k] = True
         bad = [jf.jt.name for jf in M.friction if jf.jt.name in rep or jf.jt.name in out.shared]
+        if M.loop is not None:
+            used = sorted({n.rpartition(".")[0] for n in M.loop.names if n.rpartition(".")[2] in LOADS + ("motor", "power")} & (set(rep) | set(out.shared)))
+            if used: out.notes.append("an expression uses the load in " + ", ".join(f"'{b}'" for b in used) + ": rigid parts do not determine how this load is shared with other joints, so the expression is not reliable. Use bushings or remove redundant joints.")
         if bad: out.notes.append("friction in " + ", ".join(f"'{b}'" for b in bad) + ": rigid parts do not determine how the load is shared between these joints, so this friction is not reliable. Use bushings or remove redundant joints.")
         if slow: out.notes.append(slow)
         if scene.settings.get("precise") and any("shapes" in c for c in scene.collision.values()):

@@ -532,6 +532,8 @@ class Model:
         self.constraints: list[Constraint] = []
         self.joints: list[Joint] = []
         self.forces: list[Force] = []
+        self.loop = None                           # loop.Loop: accelerations and loads used in expressions
+        self.driven = ()                           # joints whose motor is added later
         self.off: set = set()                      # ids of constraints that events have switched off
         self.coords: list = []                     # coordinates that carry a turn count (extra solver states)
         self.ground = self.add_body("ground", fixed=True)
@@ -888,7 +890,13 @@ class Model:
         return out
 
     # -- dynamics
-    def dynamics(self, S, t, stab=0.0, again=False):
+    def dynamics(self, S, t, stab=0.0):
+        """Accelerations, angular accelerations, multipliers and constraint matrix."""
+        if self.loop is None: return self._dynamics(S, t, stab)
+        def run(): x = self._dynamics(S, t, stab); return Frame(t, S, *x[:3], frozenset(self.off), self.last_friction), x
+        return self.loop.solve(S, t, run)
+
+    def _dynamics(self, S, t, stab=0.0, again=False):
         """stab (1/s) > 0 adds Baumgarte terms that pull the state back onto the constraints."""
         N = len(self.bodies)
         F = np.zeros((N, 3)); T = np.zeros((N, 3))
@@ -914,7 +922,7 @@ class Model:
         else: sol = sol[:, 0]
         lam = np.zeros(self.m); lam[keep] = sol[nd:]
         if not again and any([c.orient(lam[r0:r0 + 1]) for c, r0 in zip(self.constraints, self.row0) if isinstance(c, GearMesh)]):
-            return self.dynamics(S, t, stab, True)                    # load on the other tooth flank
+            return self._dynamics(S, t, stab, True)                    # load on the other tooth flank
         a = np.zeros((N, 3)); al = np.zeros((N, 3))
         for bi in self.dyn_idx:
             c = self.col[bi]; a[bi] = sol[c:c + 3]; al[bi] = sol[c + 3:c + 6]

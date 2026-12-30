@@ -48,13 +48,14 @@ class Follower(Constraint):
     order 0: x'' = (E - x) / T^2 - 2 x' / T; order 1: x'' = (E - x') / T; order 2: x'' = E. T is the time constant of the drive."""
     rows = 1; T = 1e-3
 
-    def __init__(self, x, f, order): self.x, self.f, self.order, self.i, self.j, self.e0 = x, f, order, x.i, x.j, 0.0
-    def start(self, S): self.e0 = self.f.at(0.0, S) if self.order == 0 else 0.0                  # a displacement starts from the pose drawn
+    def __init__(self, x, f, order): self.x, self.f, self.order, self.i, self.j, self.e0 = x, f, order, x.i, x.j, 0.0 if order else None
+    def start(self, S, t=0.0):                                                                 # a displacement starts from the pose drawn
+        if self.order == 0: self.e0 = self.f.at(0.0, S)
     def phi(self, S, t): return np.zeros(1)
     def blocks(self, S, t): return [(k, b[None]) for k, b in self.x.jac(S)]
     def vel_rhs(self, S, t): return np.array([self.x.rate(S)])
 
     def acc_rhs(self, S, t):
         E, T = self.f.at(t, S), self.T
-        a = E if self.order == 2 else (E - self.x.rate(S)) / T if self.order else (E - self.e0 - self.x.value(S)) / T**2 - 2 * self.x.rate(S) / T
+        a = E if self.order == 2 else (E - self.x.rate(S)) / T if self.order else (E - (E if self.e0 is None else self.e0) - self.x.value(S)) / T**2 - 2 * self.x.rate(S) / T
         return np.array([a - self.x.quad(S)])

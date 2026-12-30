@@ -29,6 +29,7 @@ def one(kind, **k):
     sc = arm(); sc.joints[1] = J("j2", kind, "a", "b", (.2, 0, 0), k.pop("ax", (0, 1, 0)), **k); return sc
 
 
+def plus(f): sc = arm(); sc.forces.append(f); return sc
 def with_motor(m): sc = arm(); sc.joints[0].motor = m; return sc
 def with_(n, **k): sc = arm(); [setattr(sc.joints[n], a, v) for a, v in k.items()]; return sc
 def free(sc, v=(.3, .1, 0), w=(2, 9, 1)): sc.parts[0].initial_velocity, sc.parts[0].initial_angular_velocity = list(v), list(w); return sc
@@ -97,6 +98,7 @@ CASES = {
     "acceleration servo": servo,
     "distance that changes": lambda: one("distance", point2=[.3, .1, .05], motor=MotorDef("oscillating", dict(amplitude=.03, freq_hz=3.0))), "angle that changes": lambda: one("angle", ax=(1, 0, 0), axis2=[1, 1, 0], motor=MotorDef("distance", dict(displacement=.4, start=0.0, duration=.15))),
     "motor follows a result": lambda: with_(1, motor=MotorDef("expression", dict(text="2*DTOR*{j1.angle}", quantity="displacement"))),
+    "force from an acceleration": lambda: plus(F("fa", "applied", part="a", point=[.2, 0, 0], direction=[0, 1, 0], magnitude=dict(kind="expression", text="-0.0005*{a.ay} + 0.2*{j1.force}"))),
     "touching curves": curves, "curve contact, rigid": lambda: disc("rigid"), "curve contact, elastic": lambda: disc("elastic"),
     "precise contact": precise, "rigid contact": lambda: drop("rigid"), "elastic contact": lambda: drop("elastic"), "contact groups": lambda: drop("rigid", True),
 }

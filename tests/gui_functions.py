@@ -40,6 +40,10 @@ def main():
     run_dialog(force, lambda: tool(win, "act_add_force")); r = solve("0.3", "0.005"); w = math.sqrt(500 / sc.part("piston").mass); x = r.r[:, i, 0] - r.r[0, i, 0]; check(np.allclose(x, .01 * (1 - np.cos(w * r.t)), atol=1e-7), "force from the travel swings the piston about 10 mm as a spring")
     def again(d): check(d.rows.expr.text() == "-0.5*ABS(1)*({s.travel}-10)" and d.rows.res.count() > 5, "editing shows the expression"); d.reject()
     run_dialog(again, lambda: win.edit_item(win.tree.findItems("Force1", Qt.MatchContains | Qt.MatchRecursive)[0]))
+    def acc(d):
+        have = [d.rows.res.itemText(n) for n in range(d.rows.res.count())]; check(all(x in have for x in ("s.acceleration", "s.force", "s.my", "piston.ax", "piston.alz")) and "s.motor" not in have, "accelerations and joint loads offered, motor force only with a motor")
+        typed(d.rows.expr, "2-0.0005*"); pick(d.rows.res, "s.acceleration"); check(d.rows.expr.text() == "2-0.0005*{s.acceleration}", d.rows.expr.text()); shot(d, "f_acceleration"); ok(d)
+    run_dialog(acc, lambda: win.edit_item(win.tree.findItems("Force1", Qt.MatchContains | Qt.MatchRecursive)[0])); r = solve(); check(np.allclose(r.a[:, i, 0], 2 / (sc.part("piston").mass + .5), rtol=1e-6), "force against the acceleration acts like 0.5 kg more mass")
 
     def contact(d):
         [click(d.checks[n], QPoint(8, 8)) for n in ("piston", "ground_rail")]; check(d.mat.isVisible(), "material pair in the contact dialog")

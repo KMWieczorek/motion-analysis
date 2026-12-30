@@ -70,7 +70,7 @@ def test_impact_stop_returns_the_speed():
 
 
 def test_result_errors():
-    for text, msg in (("{q.x}", "unknown result"), ("{s.angle}", "travel"), ("{p.ax}", "unknown result")):
+    for text, msg in (("{q.x}", "unknown result"), ("{s.angle}", "travel"), ("{s.motor}", "no motor")):
         with pytest.raises(ValueError, match=msg): NativeEngine().run(slide(text), .1, .01)
     sc = slide("1"); sc.joints[0].motor = MotorDef("expression", dict(text="{q.x}"))
     with pytest.raises(ValueError, match="motor on 's': unknown result"): NativeEngine().run(sc, .1, .01)

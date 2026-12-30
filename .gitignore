@@ -6,3 +6,4 @@ _dl/
 _shots/
 chrono_ref/out/
 motion.log
+tests/.durations.json

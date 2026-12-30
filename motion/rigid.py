@@ -312,30 +312,38 @@ class RigidStepper:
             else: self.impact(S, t, pts, J, v, u); return 0.0
         mu = np.array([P.law["mu_s"] if np.hypot(*v[c, 1:]) < P.law["v_slide"] else P.law["mu_d"] for c, P in enumerate(pts)])
         b = np.array([-2 * max(P.gap, 0) / h for P in pts])
-        for again in range(4):
-            if again and self.damped: self.set_vel(mid, (u + un) / 2)
-            self.setup(mid, t + h / 2); jl = {}
-            if self.fs is not None and self.fs.n: un, L, r, f = self.solve_joints(u + h * self.Mi @ self.fr, self.vel, J, b, mu, h); jl = self.fs.loads(f)
-            else: un, L, r = self.solve(u + h * self.Mi @ self.fr, self.vel, J, b, mu)
-            turn = [c for c, k in zip(M.constraints, M.row0) if isinstance(c, GearMesh) and again < 3 and c.orient(L[k:k + 1])]
-            if not turn and (again or not self.damped): break               # again: load on the other tooth flank, or dampers with the mean speeds of the step
-        C = M.compiled; ml = [np.zeros((0, 6))] * 2; rest = {}                    # joint impulses on the bodies, about their centres of mass
-        if C.all: _, Bi, Bj, _, _ = C.eval(mid, t + h / 2); x = L[:len(Bi), None]; ml = [-Bi * x, -Bj * x]
-        for c, r0 in C.rest: rest[id(c)] = [(bi, -blk.T @ L[r0:r0 + c.rows]) for bi, blk in c.blocks(mid, t + h / 2)]
-        for n, (P, f, mo) in jl.items():
-            jt = next(j for j in M.joints if j.name == n); rest[n] = [(bi, s * h * np.r_[f, mo + cross(P - mid.r[bi], f)]) for bi, s in ((jt.j, 1.0), (jt.i, -1.0))]
-        self.stop = {}
-        for c, P in enumerate(pts):                                                     # stops load the joint itself
-            if P.stop and r[3 * c] > 0:
-                l, s = P.stop; n = l.jt.name; x = s * l.ell * r[3 * c]; got = dict(rest.get(n, [])); self.stop[n, l.what] = x
-                for bi, row in l.x.jac(mid): got[bi] = got.get(bi, 0) + x * row
-                rest[n] = [(bi, got[bi]) for bi in (l.jt.j, l.jt.i)]
-        self.on_bodies = (*ml, rest); self.on_joints = {}; self.dL = np.zeros((len(M.bodies), 3))
-        for b in M.dyn_idx: c = M.col[b]; I = mid.A[b] @ M.bodies[b].inertia @ mid.A[b].T; self.dL[b] = I @ (un - u)[c + 3:c + 6] + h * cross(mid.w[b], I @ mid.w[b])      # change of angular momentum
-        for jt, own, ids in self.parts_of:                                              # load on body j about the joint point, world and joint axes
-            x = sum((ml[s][rows].sum(axis=0) for s, rows in own), np.zeros(6)) + sum((f for n in ids for bi, f in rest.get(n, []) if bi == jt.j), np.zeros(6)); A = mid.A[jt.i]
-            y = x[3:] - cross(mid.A[jt.j] @ jt.s_j, x[:3]); E = np.array([A @ jt.f_i, A @ jt.g_i, A @ jt.axis_i]) if jt.axis_i is not None else np.eye(3)
-            self.on_joints[jt.name] = np.concatenate([x[:3], y, E @ x[:3], E @ y])
+        def attempt():
+            un = u
+            for again in range(4):
+                if again and self.damped: self.set_vel(mid, (u + un) / 2)
+                self.setup(mid, t + h / 2); jl = {}
+                if self.fs is not None and self.fs.n: un, L, r, f = self.solve_joints(u + h * self.Mi @ self.fr, self.vel, J, b, mu, h); jl = self.fs.loads(f)
+                else: un, L, r = self.solve(u + h * self.Mi @ self.fr, self.vel, J, b, mu)
+                turn = [c for c, k in zip(M.constraints, M.row0) if isinstance(c, GearMesh) and again < 3 and c.orient(L[k:k + 1])]
+                if not turn and (again or not self.damped): break               # again: load on the other tooth flank, or dampers with the mean speeds of the step
+            C = M.compiled; ml = [np.zeros((0, 6))] * 2; rest = {}                    # joint impulses on the bodies, about their centres of mass
+            if C.all: _, Bi, Bj, _, _ = C.eval(mid, t + h / 2); x = L[:len(Bi), None]; ml = [-Bi * x, -Bj * x]
+            for c, r0 in C.rest: rest[id(c)] = [(bi, -blk.T @ L[r0:r0 + c.rows]) for bi, blk in c.blocks(mid, t + h / 2)]
+            for n, (P, f, mo) in jl.items():
+                jt = next(j for j in M.joints if j.name == n); rest[n] = [(bi, s * h * np.r_[f, mo + cross(P - mid.r[bi], f)]) for bi, s in ((jt.j, 1.0), (jt.i, -1.0))]
+            self.stop = {}
+            for c, P in enumerate(pts):                                                     # stops load the joint itself
+                if P.stop and r[3 * c] > 0:
+                    l, s = P.stop; n = l.jt.name; x = s * l.ell * r[3 * c]; got = dict(rest.get(n, [])); self.stop[n, l.what] = x
+                    for bi, row in l.x.jac(mid): got[bi] = got.get(bi, 0) + x * row
+                    rest[n] = [(bi, got[bi]) for bi in (l.jt.j, l.jt.i)]
+            self.on_bodies = (*ml, rest); self.on_joints = {}; self.dL = np.zeros((len(M.bodies), 3))
+            for q in M.dyn_idx: c = M.col[q]; I = mid.A[q] @ M.bodies[q].inertia @ mid.A[q].T; self.dL[q] = I @ (un - u)[c + 3:c + 6] + h * cross(mid.w[q], I @ mid.w[q])      # change of angular momentum
+            for jt, own, ids in self.parts_of:                                              # load on body j about the joint point, world and joint axes
+                x = sum((ml[s][rows].sum(axis=0) for s, rows in own), np.zeros(6)) + sum((f for n in ids for bi, f in rest.get(n, []) if bi == jt.j), np.zeros(6)); A = mid.A[jt.i]
+                y = x[3:] - cross(mid.A[jt.j] @ jt.s_j, x[:3]); E = np.array([A @ jt.f_i, A @ jt.g_i, A @ jt.axis_i]) if jt.axis_i is not None else np.eye(3)
+                self.on_joints[jt.name] = np.concatenate([x[:3], y, E @ x[:3], E @ y])
+            return un, L, r, jl
+        def frame():
+            x = attempt(); a = np.zeros((len(M.bodies), 3)); al = np.zeros_like(a)
+            for q in M.dyn_idx: c = M.col[q]; a[q], al[q] = (x[0] - u)[c:c + 3] / h, (x[0] - u)[c + 3:c + 6] / h
+            return Frame(t + h / 2, mid, a, al, x[1] / h, frozenset(M.off), {}, None, {n: y / h for n, y in self.on_joints.items()}), x
+        un, L, r, jl = attempt() if M.loop is None else M.loop.solve(mid, t + h / 2, frame)
         mid0 = mid.r.copy(); S.r, S.q, S.A, S.aux = mid.r, mid.q, mid.A, mid.aux; self.set_vel(S, un); self.drift(S, h / 2)
         self.correct(S, t + h, pts, J)
         self.last = (pts, r, J); rec(h, (un - u), L, pts, r, mid0, jl)

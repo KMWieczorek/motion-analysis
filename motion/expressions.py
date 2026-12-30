@@ -2,7 +2,7 @@
 (c_Supported_Functions_SWMotion and the page of each function). Names in any case. Angles in radians, or a number followed by D for degrees: SIN(30D).
 
 Variables: t or TIME (s), or CYCLE (cycle angle in deg) when the profile runs over a cycle. Forces may also use results in braces: {hinge.angle},
-{rod.vx}, {rod.crank.distance}; see RESULTS. Accelerations and reaction forces are not offered: they depend on the force itself at the same moment.
+{rod.vx}, {rod.crank.distance}; see RESULTS. Accelerations and reaction loads depend on the force itself at the same moment; loop.py solves for them.
 
 Differences from the help, where a page contradicts itself: CHEBY uses the standard recurrence T(j) = 2 x T(j-1) - T(j-2) (the page prints a product),
 AINT(-6.5) is -6 as its formula says (its example says 0). ATAN2 uses the signs of both arguments.
@@ -17,8 +17,9 @@ import sympy as sp
 
 from .functions import Function
 
-RESULTS = {"joint": ("angle", "speed"), "slide": ("travel", "speed"), "part": ("x", "y", "z", "vx", "vy", "vz", "wx", "wy", "wz"), "pair": ("distance", "distance_speed")}
-UNITS = "mm, mm/s, deg and deg/s; positions and distances are of the centres of mass"
+LOADS = ("force", "fx", "fy", "fz", "moment", "mx", "my", "mz"); ACC = ("ax", "ay", "az", "alx", "aly", "alz"); MOTION = ("acceleration", "motor", "power")
+RESULTS = {"joint": ("angle", "speed"), "slide": ("travel", "speed"), "part": ("x", "y", "z", "vx", "vy", "vz", "wx", "wy", "wz", *ACC), "pair": ("distance", "distance_speed")}
+UNITS = "mm, mm/s, mm/s², deg, deg/s, deg/s², N, N·m and W; positions, distances and accelerations are of the centres of mass (al = angular acceleration); joint loads act on part B, world axes"
 
 
 class _int(sp.Function):                                    # towards zero; slope 0 between the jumps
@@ -133,21 +134,26 @@ def split(name, joints, parts):
     """'{a.b.quantity}' -> (kind, names, quantity). joints: name -> kind of joint. Names may contain points."""
     head, _, q = name.rpartition("."); pick = [("part", (p,)) for p in parts if p == head] + [("joint", (j,)) for j in joints if j == head] + [("pair", (a, b)) for a in parts for b in parts if a != b and f"{a}.{b}" == head]
     for kind, names in pick:
-        if q in RESULTS[kind] or (kind == "joint" and q in RESULTS["slide"]): return kind, names, q
+        if q in RESULTS[kind] or (kind == "joint" and (q in LOADS or (joints[names[0]] and q in RESULTS["slide"] + MOTION))): return kind, names, q
     raise ValueError(f"unknown result '{{{name}}}'" + ("" if pick else f": there is no part or joint with motion named '{head}'"))
 
 
 def offered(scene, motor_joints, linear):
     """All results that a force can use in this study."""
     parts = [p.name for p in scene.parts if not p.fixed]; al = [p.name for p in scene.parts]
-    return [f"{j.name}.{q}" for j in scene.joints if j.kind in motor_joints for q in RESULTS["slide" if j.kind in linear else "joint"]] + [f"{p}.{q}" for p in parts for q in RESULTS["part"]] + \
+    return [f"{j.name}.{q}" for j in scene.joints if j.kind in motor_joints for q in RESULTS["slide" if j.kind in linear else "joint"] + MOTION[:3 if j.motor else 1]] + [f"{j.name}.{q}" for j in scene.joints for q in LOADS] + [f"{p}.{q}" for p in parts for q in RESULTS["part"]] + \
            [f"{a}.{b}.{q}" for n, a in enumerate(al) for b in al[n + 1:] if a in parts or b in parts for q in RESULTS["pair"]]
 
 
 def reader(name, model, joint_map, body, linear):
     """Function of the state for one result name (window units: mm, deg)."""
-    kinds = {n: j.kind for n, j in joint_map.items() if j.coord is not None or j.kind in ("revolute", "prismatic", "cylindrical", "screw")}
+    from .loop import Loop, meter
+    kinds = {n: j.kind if j.coord is not None or j.kind in ("revolute", "prismatic", "cylindrical", "screw") else "" for n, j in joint_map.items() if j.kind not in ("gear", "rack", "coupler")}
     kind, names, q = split(name, kinds, [b.name for b in model.bodies]); deg = 180 / math.pi
+    if q in ACC or (kind == "joint" and q in LOADS + MOTION):
+        if q in ("motor", "power") and joint_map[names[0]].driver is None and names[0] not in model.driven: raise ValueError(f"'{{{name}}}': this joint has no motor")
+        if model.loop is None: model.loop = Loop(model)
+        return model.loop.add(name, meter(model, joint_map, kind, names, q, [body(n).index for n in names] if kind == "part" else [], kind == "joint" and joint_map[names[0]].kind in linear))
     if kind == "joint":
         jt = joint_map[names[0]]; lin = jt.kind in linear; x = jt.coord or (model.trans_coord(jt) if lin else model.rot_coord(jt)); u = 1e3 if lin else deg
         if q != "speed" and (q == "travel") != lin: raise ValueError(f"'{{{name}}}': this joint has {'travel' if lin else 'angle'}")
