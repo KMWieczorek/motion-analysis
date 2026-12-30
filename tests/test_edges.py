@@ -38,3 +38,12 @@ def test_small_gaps_are_closed_and_large_ones_are_not(tmp_path):
 def test_display_triangles_do_not_spoil_the_mesh_for_contact(tmp_path):
     pin = cq.Workplane().circle(4.5).extrude(65).cut(cq.Workplane("XZ", origin=(0, 20, 6)).circle(1.5).extrude(40)).cut(cq.Workplane("XZ", origin=(0, 20, 59)).circle(1.5).extrude(40))
     g = load(tmp_path, pin=(pin, (1, 2, 3)))["pin"]; v, f = g.collision_mesh(); s = CollisionShape(v - g.com, f, "pin"); assert s.solid.volume() == pytest.approx(g.volume, rel=2e-3)
+
+
+def test_a_part_with_two_contact_partners_is_prepared_once_for_each(monkeypatch):
+    import trimesh
+    from motion import rigid
+    m = trimesh.creation.box((1, 1, 1)); s = CollisionShape(np.array(m.vertices), np.array(m.faces), "cube")
+    a, b = rigid.inflate(s, 1e-3), rigid.inflate(s, 2e-3)
+    assert a.volume() == pytest.approx(1.002**3, rel=1e-12) and b.volume() == pytest.approx(1.004**3, rel=1e-12)
+    assert rigid.inflate(s, 1e-3) is a and rigid.inflate(s, 2e-3) is b

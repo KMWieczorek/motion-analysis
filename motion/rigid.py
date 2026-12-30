@@ -65,8 +65,9 @@ class JointLimit:
 
 
 def inflate(shape, by=MARGIN):
-    """The part's solid with every face moved outwards by `by` (cached on the shape)."""
-    if getattr(shape, "big", None) is None or shape.grown != by:
+    """The part's solid with every face moved outwards by `by`. Kept on the shape, one for each `by`: a part that touches several others needs several."""
+    have = shape.__dict__.setdefault("inflated", {})
+    if by not in have:
         import manifold3d
         import trimesh
         m = trimesh.Trimesh(shape.verts, shape.faces, process=False)
@@ -80,10 +81,10 @@ def inflate(shape, by=MARGIN):
             d[v] = np.linalg.lstsq(np.array(keep), np.ones(len(keep)), rcond=1e-4)[0]
             L = np.linalg.norm(d[v])
             if L > 5: d[v] *= 5 / L
-        shape.big = manifold3d.Manifold(manifold3d.Mesh64(shape.verts + by * d, shape.faces.astype(np.uint64))).as_original()
-        shape.grown = by
-        if shape.big.status() != manifold3d.Error.NoError or shape.big.is_empty(): raise ValueError(f"could not prepare '{shape.name}' for rigid contact")
-    return shape.big
+        big = manifold3d.Manifold(manifold3d.Mesh64(shape.verts + by * d, shape.faces.astype(np.uint64))).as_original()
+        if big.status() != manifold3d.Error.NoError or big.is_empty(): raise ValueError(f"could not prepare '{shape.name}' for rigid contact")
+        have[by] = big
+    return have[by]
 
 
 def _pick(P, t, n, m=MARGIN):
@@ -110,9 +111,9 @@ def find(a, ra, Aa, b, rb, Ab, i, j, law, grow=MARGIN, seeds=False):
     """Contact points between shape a (body i) and shape b (body j) with a gap below grow; negative gap = penetration. seeds: more points, to start precise contact from."""
     d = rb + Ab @ b.centre - ra - Aa @ a.centre
     if np.any(np.abs(d) > np.abs(Aa) @ a.half + np.abs(Ab) @ b.half + 2 * grow): return []
-    both = inflate(a, grow) ^ b.solid.transform(np.column_stack([Aa.T @ Ab, Aa.T @ (rb - ra)]))
+    big = inflate(a, grow); both = big ^ b.solid.transform(np.column_stack([Aa.T @ Ab, Aa.T @ (rb - ra)]))
     if both.is_empty(): return []
-    out = []; ida = a.big.original_id(); patch = 0
+    out = []; ida = big.original_id(); patch = 0
     def add(P, n, t, sel):
         for k in sel: out.append(Point(i, j, ra + Aa @ P[k], Aa @ n, grow - float(t[k]), law, None, patch))
     for reg in both.decompose():
