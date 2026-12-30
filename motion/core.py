@@ -685,9 +685,10 @@ class Model:
         cs = [Spherical(bi.index, si, bj.index, sj), Dot1(bi.index, bi.local_vec(pi), bj.index, bj.local_vec(pj))]
         return self._add_joint(Joint(name, "universal", bi.index, bj.index, cs, si, sj, bi.local_vec(a), None, bi.local_vec(pi), bi.local_vec(cross(a, pi))))
 
-    def add_primitive(self, name, kind, bi, bj, point, axis, axis2=None):
+    def add_primitive(self, name, kind, bi, bj, point, axis, axis2=None, motor=None):
         """planar: faces stay flush (3 rows, axis = normal). inplane: point of j stays in a plane of i (1). inline: point of j stays
-        on a line of i (2). parallel: axes stay parallel (2). perpendicular: axis on i and axis2 on j stay at right angles (1)."""
+        on a line of i (2). parallel: axes stay parallel (2). perpendicular: axis on i and axis2 on j stay at right angles (1).
+        angle: the angle between them stays as drawn, or changes by motor(t) (1)."""
         si, sj, hi, fi, gi, hj, fj, gj = self._joint_frames(bi, bj, point, axis)
         i, j = bi.index, bj.index
         par = lambda: [Dot1(i, hi, j, fj), Dot1(i, hi, j, gj)]
@@ -698,7 +699,10 @@ class Model:
         elif kind == "angle":
             b = np.asarray(axis2, float) / np.linalg.norm(axis2); c = float(bi.A @ hi @ b)
             if abs(c) > 0.9998: raise ValueError(f"joint '{name}': the two axes are almost parallel; use a parallel joint")
-            cs = [Dot1(i, hi, j, bj.local_vec(b), c)]
+            from .mates import AngleCoord
+            from .path import PathDriver
+            x = self._coord(AngleCoord(i, hi, j, bj.local_vec(b))); drv = PathDriver(x, motor) if motor is not None else None
+            return self._add_joint(Joint(name, kind, i, j, [drv or Dot1(i, hi, j, bj.local_vec(b), c)], si, sj, hi, drv, fi, gi, coord=x))
         elif kind == "perpendicular":
             b = np.asarray(axis2, float) / np.linalg.norm(axis2)
             if abs(bi.A @ hi @ b) > 1e-3: raise ValueError(f"joint '{name}': the two axes are not at right angles")
@@ -706,13 +710,15 @@ class Model:
         else: raise ValueError(kind)
         return self._add_joint(Joint(name, kind, i, j, cs, si, sj, hi, None, fi, gi))
 
-    def add_distance(self, name, bi, bj, point, point2):
-        """The distance between a point of i and point2 of j stays as drawn."""
-        from .path import PointDistance
+    def add_distance(self, name, bi, bj, point, point2, motor=None):
+        """The distance between a point of i and point2 of j stays as drawn, or changes by motor(t) (m)."""
+        from .mates import DistCoord
+        from .path import PathDriver, PointDistance
         L = float(np.linalg.norm(np.subtract(point2, point)))
         if L < 1e-6: raise ValueError(f"joint '{name}': the two points are the same; use a spherical joint")
         si, sj = bi.local_point(point), bj.local_point(point2)
-        return self._add_joint(Joint(name, "distance", bi.index, bj.index, [PointDistance(bi.index, si, bj.index, sj, L)], si, sj))
+        x = self._coord(DistCoord(bi.index, si, bj.index, sj)); drv = PathDriver(x, motor) if motor is not None else None
+        return self._add_joint(Joint(name, "distance", bi.index, bj.index, [drv or PointDistance(bi.index, si, bj.index, sj, L)], si, sj, None, drv, coord=x))
 
     def add_path(self, name, bi, bj, point, points, closed=False, follow=False, up=None, motor=None):
         """The point of j stays on the curve through `points` (world, start pose) on i. follow: j keeps its direction to the curve; up: and does not
@@ -1183,6 +1189,7 @@ class Result:
             raise ValueError("joint has no motor")
         r0 = m.row0[m.constraints.index(c)]
         if joint.kind == "path": return np.array([-fr.lam[r0] / joint.coord.geom(fr.S)[5] for fr in self.frames])
+        if joint.kind in ("distance", "angle"): return np.array([-fr.lam[r0] for fr in self.frames])
         out = []
         for fr in self.frames:
             lam = fr.lam[r0:r0 + 1]
@@ -1195,7 +1202,7 @@ class Result:
 
     def joint_motion(self, joint: Joint):
         """(displacement from the start pose, rate) of j against i: rotation about the axis, or travel for a prismatic joint."""
-        if joint.kind == "path": return np.array([joint.coord.value(f.S) for f in self.frames]), np.array([joint.coord.rate(f.S) for f in self.frames])
+        if joint.coord is not None: return np.array([joint.coord.value(f.S) for f in self.frames]), np.array([joint.coord.rate(f.S) for f in self.frames])
         F = self.frames; i, j = joint.i, joint.j; S0 = F[0].S
         h = np.array([f.S.A[i] @ joint.axis_i for f in F])
         if joint.kind == "prismatic":

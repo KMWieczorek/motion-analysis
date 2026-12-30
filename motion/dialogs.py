@@ -21,7 +21,7 @@ from . import materials
 from .expressions import FUNCTIONS, UNITS
 from .path import Path
 from .curves import common_plane
-from . import coil, library
+from . import coil, library, plotstyle
 from .quantities import ALERTS, CHOICES, SENSOR_VALUES
 from .scene import ACCURACY, CsysDef, SensorDef, LIMITS, LINEAR, load_function, save_function, EventDef, GroupDef, JointDef, MotorDef, ForceDef, CouplingDef, GROUND, JOINT_KINDS, MOTOR_JOINTS, COUPLING_KINDS, BUSHING, MOTOR_KINDS, QUANTITIES, FORCE_PROFILES, force_function
 
@@ -72,8 +72,8 @@ HELP = {"revolute": "Hinge: turns about the axis.", "prismatic": "Slides along t
         "spherical": "Ball joint.", "fixed": "No relative motion.", "universal": "Cardan joint between shaft A (axis) and shaft B (second axis).",
         "screw": "Turns about the axis and advances by the lead per turn.", "planar": "Two flat faces stay flush; axis = face normal.",
         "inplane": "Point of B stays in a plane of A; axis = plane normal.", "inline": "Point of B stays on a line of A.",
-        "parallel": "Axis of B stays parallel to the axis of A.", "perpendicular": "Second axis (on B) stays at right angles to the axis (on A).", "angle": "The angle between the axis (on A) and the second axis (on B) stays as drawn.",
-        "distance": "The distance between a point of A and a point of B stays as drawn.", "path": "The point of B stays on a curve of A: an edge, or points from a file.", "curve": "A curve of A and a curve of B, in the same or parallel planes, always touch (cam and follower). No friction. For curves that can separate use a contact."}
+        "parallel": "Axis of B stays parallel to the axis of A.", "perpendicular": "Second axis (on B) stays at right angles to the axis (on A).", "angle": "The angle between the axis (on A) and the second axis (on B) stays as drawn, or a motor changes it (within 0 to 180 deg).",
+        "distance": "The distance between a point of A and a point of B stays as drawn, or a motor changes it.", "path": "The point of B stays on a curve of A: an edge, or points from a file.", "curve": "A curve of A and a curve of B, in the same or parallel planes, always touch (cam and follower). No friction. For curves that can separate use a contact."}
 
 
 class BushingBox(W.QGroupBox):
@@ -259,7 +259,7 @@ class SettingsDialog(W.QDialog):
     def __init__(self, parent, s):
         super().__init__(parent); self.setWindowTitle("Study settings"); self.setObjectName("SettingsDialog"); f = W.QFormLayout(self); self.old = s
         self.acc = W.QComboBox(); self.acc.setObjectName("set_accuracy"); self.acc.addItems(list(ACCURACY)); self.acc.setCurrentText(s["accuracy"]); self.mesh = _spin(0.001, 10, s["mesh_tol"], 3, " mm"); self.mesh.setObjectName("set_mesh")
-        self.live = W.QCheckBox("Show the motion while it is calculated"); self.live.setObjectName("set_live"); self.live.setChecked(s["live"]); f.addRow("Accuracy", self.acc); f.addRow("Contact shapes within", self.mesh); f.addRow("", self.live)
+        self.live = W.QCheckBox("Show the motion while it is calculated"); self.live.setObjectName("set_live"); self.live.setChecked(s["live"]); f.addRow("Accuracy", self.acc); f.addRow("Contact shapes within", self.mesh); self.precise = W.QCheckBox("Precise contact on the true curved surfaces (rigid contact only, slower)"); self.precise.setObjectName("set_precise"); self.precise.setChecked(bool(s.get("precise"))); f.addRow("", self.precise); f.addRow("", self.live)
         n = W.QLabel("High and very high tighten the error limits 10 and 100 times; rigid contact takes steps 2 and 4 times shorter. Contact uses triangles; this is how far they may lie from curved faces. Smaller values take longer."); n.setWordWrap(True); f.addRow(n)
         f.addRow(W.QLabel("<b>Units of plots, sensors and the CSV file</b>")); self.u = {}
         for k, v in CHOICES.items(): c = W.QComboBox(); c.setObjectName("set_" + k.replace(" ", "_")); c.addItems(v); c.setCurrentText(s["units"][k]); f.addRow(k.capitalize(), c); self.u[k] = c
@@ -267,7 +267,35 @@ class SettingsDialog(W.QDialog):
         self.keep = W.QCheckBox("Use as defaults for new studies"); self.keep.setObjectName("set_default"); f.addRow("", self.keep); _buttons(self, f)
 
     def _ok(self): self.accept()
-    def result(self): return {**self.old, "accuracy": self.acc.currentText(), "mesh_tol": self.mesh.value(), "live": self.live.isChecked(), "units": {k: c.currentText() for k, c in self.u.items()}}
+    def result(self): return {**self.old, "accuracy": self.acc.currentText(), "mesh_tol": self.mesh.value(), "precise": self.precise.isChecked(), "live": self.live.isChecked(), "units": {k: c.currentText() for k, c in self.u.items()}}
+
+
+class PlotDialog(W.QDialog):
+    """Plot properties: titles, ranges, text size, grid, legend, curves, numbers, colours."""
+    def __init__(self, parent, p, now):
+        """p: plotstyle.PLOT values; now: [x0, x1, y0, y1] shown at the moment."""
+        super().__init__(parent); self.setWindowTitle("Plot properties"); self.setObjectName("PlotDialog"); f = W.QFormLayout(self); E = lambda k: self._named(W.QLineEdit(p[k]), k)
+        def C(k, v): c = self._named(W.QComboBox(), k); c.addItems(v); c.setCurrentText(p[k]); return c
+        self.title, self.xl, self.yl = E("title"), E("xlabel"), E("ylabel"); self.xl.setPlaceholderText("as chosen under 'Plot against'"); [f.addRow(a, w) for a, w in (("Title", self.title), ("Horizontal axis title", self.xl), ("Vertical axis title", self.yl))]; self.lim = {}
+        for k, lab, d in (("xlim", "Set the horizontal range", now[:2]), ("ylim", "Set the vertical range", now[2:])):
+            b = self._named(W.QCheckBox(lab), k); v = p[k] or d; s = [self._named(_spin(-1e15, 1e15, x, 6), f"{k}{n}") for n, x in enumerate(v)]; h = W.QWidget(); l = W.QHBoxLayout(h); l.setContentsMargins(0, 0, 0, 0); [l.addWidget(x) for x in s]
+            b.setChecked(p[k] is not None); h.setEnabled(b.isChecked()); b.toggled.connect(h.setEnabled); f.addRow(b); f.addRow("from, to", h); self.lim[k] = (b, s)
+        self.size, self.width, self.dec = self._named(_spin(4, 40, p["size"], 1, " pt"), "size"), self._named(_spin(0.2, 20, p["width"], 1, " pt"), "width"), self._named(_spin(0, 12, p["decimals"], 0), "decimals")
+        self.legend, self.numbers, self.theme = C("legend", plotstyle.LEGENDS), C("numbers", plotstyle.NUMBERS), C("theme", list(plotstyle.THEMES)); self.grid, self.marker = (self._named(W.QCheckBox(t), k) for t, k in (("Grid lines", "grid"), ("Mark the time shown in the 3D view", "marker"))); self.grid.setChecked(p["grid"]); self.marker.setChecked(p["marker"])
+        for lab, w in (("Text size", self.size), ("Curve thickness", self.width), ("Legend", self.legend), ("Numbers on the axes", self.numbers), ("Decimals", self.dec), ("Background", self.theme), ("", self.grid), ("", self.marker)): f.addRow(lab, w)
+        self.form = f; self.numbers.currentTextChanged.connect(self._show); self.keep = self._named(W.QCheckBox("Use as defaults for new studies (without titles and ranges)"), "default"); f.addRow("", self.keep)
+        n = W.QLabel("Colour, line style and markers of single curves: button with the zigzag arrow above the plot."); n.setWordWrap(True); f.addRow(n); _buttons(self, f); self._show()
+
+    def _named(self, w, n): w.setObjectName("pp_" + n); return w
+    def _show(self, *_): self.form.setRowVisible(self.dec, self.numbers.currentText() != "automatic")
+
+    def _ok(self):
+        if any(b.isChecked() and s[0].value() >= s[1].value() for b, s in self.lim.values()): self.err.setText("A range must end above its start."); return
+        self.accept()
+
+    def result(self):
+        r = {k: [x.value() for x in s] if b.isChecked() else None for k, (b, s) in self.lim.items()}
+        return dict(title=self.title.text(), xlabel=self.xl.text(), ylabel=self.yl.text(), **r, size=self.size.value(), width=self.width.value(), decimals=int(self.dec.value()), legend=self.legend.currentText(), numbers=self.numbers.currentText(), theme=self.theme.currentText(), grid=self.grid.isChecked(), marker=self.marker.isChecked())
 
 
 class EventChart(W.QDialog):
@@ -528,7 +556,7 @@ class CurvePick(W.QGroupBox):
 
 
 class JointDialog(W.QDialog):
-    def __init__(self, parent, part_names, joint: JointDef | None = None, request_pick=None, next_name="Joint1"):
+    def __init__(self, parent, part_names, joint: JointDef | None = None, request_pick=None, next_name="Joint1", results=()):
         super().__init__(parent)
         self.setWindowTitle("Joint / mate"); self.setObjectName("JointDialog")
         self.request_pick = request_pick
@@ -565,7 +593,7 @@ class JointDialog(W.QDialog):
         self.p_speed = _spin(val=60.0); self.p_speed.setObjectName("motor_speed")
         self.p_amp = _spin(val=30.0); self.p_freq = _spin(val=1.0); self.p_phase = _spin(); self.p_off = _spin()
         self.p_disp = _spin(val=90.0); self.p_t0 = _spin(val=0.0); self.p_dur = _spin(val=1.0)
-        self.prof = ProfileRows(ml, "motor", "45*pi/180*sin(2*pi*t)"); self.prof.owner = self; self.quant = W.QComboBox(); self.quant.setObjectName("motor_quantity"); self.quant.addItems(QUANTITIES)
+        self.prof = ProfileRows(ml, "motor", "45*pi/180*sin(2*pi*t)", results); self.prof.owner = self; self.quant = W.QComboBox(); self.quant.setObjectName("motor_quantity"); self.quant.addItems(QUANTITIES)
         self.unit_lbl = W.QLabel()
         ml.addRow(self.unit_lbl)
         self.rows = {
@@ -621,7 +649,7 @@ class JointDialog(W.QDialog):
         if k == "expression": u = f"Value in {'rad' if self._rot() else 'm'}{n}, t in seconds, angles in rad (30D = 30 deg)"
         elif k in ("segments", "data"): u = f"Values in {'deg' if self._rot() else 'mm'}{n}"
         else: u = "Speed in rpm, angles in degrees" if self._rot() else "Speed in mm/s, lengths in mm"
-        self.unit_lbl.setText(u + (". The motion starts at 0." if n else ""))
+        self.unit_lbl.setText(u + (". The motion starts at 0." if n else "") + (" With a result in the expression the motor follows it with a time constant of 1 ms and starts from the pose drawn." if k == "expression" else "")); self.unit_lbl.setWordWrap(True)
         self.p_speed.setSuffix(" rpm" if self._rot() else " mm/s")
         for w in (self.p_amp, self.p_disp, self.p_off): w.setSuffix(" deg" if self._rot() else " mm")
 
@@ -720,7 +748,7 @@ class CouplingDialog(W.QDialog):
 
     def __init__(self, parent, joints, c: CouplingDef | None = None, next_name="Coupling1"):
         super().__init__(parent); self.setWindowTitle("Gear / cam / coupling"); self.setObjectName("CouplingDialog"); self.kinds = {j.name: j.kind for j in joints}
-        f = W.QFormLayout(self); rot = [j.name for j in joints if j.kind in ("revolute", "screw")]; lin = [j.name for j in joints if j.kind in LINEAR]
+        f = W.QFormLayout(self); rot = [j.name for j in joints if j.kind in ("revolute", "screw")]; lin = [j.name for j in joints if j.kind == "prismatic"]
         self._names = {"gear": ([j.name for j in joints if j.kind == "revolute"],) * 2, "rack": ([j.name for j in joints if j.kind == "revolute"], lin), "ratio": (rot + lin, rot + lin), "cam": (rot, lin + rot)}
         self.name = W.QLineEdit(c.name if c else next_name); self.name.setObjectName("coupling_name")
         self.kind = W.QComboBox(); self.kind.setObjectName("coupling_kind"); self.kind.addItems([self.LABEL[k] for k in COUPLING_KINDS])

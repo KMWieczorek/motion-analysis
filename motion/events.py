@@ -129,7 +129,7 @@ class EventRunner:
         def coord(n):
             if n not in self.joints: raise ValueError(f"joint '{n}' does not exist")
             jt = self.joints[n]
-            if jt.kind == "path": return jt.coord
+            if jt.coord is not None: return jt.coord
             if jt.axis_i is None or jt.kind not in ("revolute", "prismatic", "cylindrical", "screw"): raise ValueError(f"joint '{n}' has no single motion")
             if n not in self.coord: self.coord[n] = model.trans_coord(jt) if jt.kind == "prismatic" else model.rot_coord(jt)
             return self.coord[n]

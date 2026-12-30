@@ -63,8 +63,19 @@ Impacts give an impulse, never a force. Method: Moreau time stepping, steps of 0
 | Loads file | forces and moments on the Geneva wheel, added up from the file alone, balance within 2 % of the largest load |
 
 Limits: forces are means over one output step; the split between several contact points or redundant joints is not determined for rigid
-bodies and is marked in the results; the CAD faces are triangles (0.02 mm tolerance), which causes the scatter in single frames; cannot be combined with
-bushings or with elastic contact in one study; parts must not overlap at the start. Geneva: about 20 s per simulated second.
+bodies and is marked in the results; cannot be combined with
+bushings or with elastic contact in one study; parts must not overlap at the start. Geneva: about 15 s per simulated second with triangles, 55 to 75 s with precise contact.
+
+### Precise contact (`motion/precise.py`), on by default
+
+Triangles only say where to look; the contact is then solved on the true faces and edges (OpenCascade).
+| Check (`tests/test_precise.py`) | Result |
+|---|---|
+| Smallest gap against the distance function of OpenCascade, 8 shapes (ball, box, cylinder, cone, frustum, torus, rounded box, spline body), 1152 random poses in a single run (the test has about 128 others) | 1151 within 0.001 um; in the other one both ends of the smaller gap lie on the parts, so the library missed it |
+| Cylinder of 30 mm rolling down 10 deg, 0.3 s | normal force m g cos within 1e-6, way within 1e-10. With triangles: way 1.7 % off, normal force up to 74 % off, because the polygon rattles |
+| Ball in a groove | period within 0.2 % of the formula, stays on the surface within 0.2 um |
+| Geneva drive | index step 90.01 deg (triangles: 90.11 deg) |
+
 
 ## Elastic contact, optional (`motion/contact.py`)
 Shape overlap comes from an existing library, Manifold (Apache 2.0), which works on closed meshes with hollows. The force law is

@@ -63,9 +63,9 @@ class JointLimit:
         return out
 
 
-def inflate(shape):
-    """The part's solid with every face moved outwards by MARGIN (cached on the shape)."""
-    if getattr(shape, "big", None) is None:
+def inflate(shape, by=MARGIN):
+    """The part's solid with every face moved outwards by `by` (cached on the shape)."""
+    if getattr(shape, "big", None) is None or shape.grown != by:
         import manifold3d
         import trimesh
         m = trimesh.Trimesh(shape.verts, shape.faces, process=False)
@@ -79,14 +79,15 @@ def inflate(shape):
             d[v] = np.linalg.lstsq(np.array(keep), np.ones(len(keep)), rcond=1e-4)[0]
             L = np.linalg.norm(d[v])
             if L > 5: d[v] *= 5 / L
-        shape.big = manifold3d.Manifold(manifold3d.Mesh64(shape.verts + MARGIN * d, shape.faces.astype(np.uint64))).as_original()
+        shape.big = manifold3d.Manifold(manifold3d.Mesh64(shape.verts + by * d, shape.faces.astype(np.uint64))).as_original()
+        shape.grown = by
         if shape.big.status() != manifold3d.Error.NoError or shape.big.is_empty(): raise ValueError(f"could not prepare '{shape.name}' for rigid contact")
     return shape.big
 
 
-def _pick(P, t, n):
+def _pick(P, t, n, m=MARGIN):
     """Few points that hold the same load: the closest one and the outermost ones in the contact plane."""
-    k = np.nonzero(t > 0.5 * min(MARGIN, t.max()))[0]
+    k = np.nonzero(t > 0.5 * min(m, t.max()))[0]
     if len(k) <= 4: return k
     f, g = perpendicular_pair(n); q = P[k] @ np.array([f, g]).T; q = q - q.mean(axis=0); out = [int(np.argmax(t[k]))]
     for a in np.arange(8) * math.pi / 4 + 0.1:
@@ -104,15 +105,15 @@ def _thickness(o, d, T):
     return np.where((u >= -1e-9) & (v >= -1e-9) & (u + v <= 1 + 1e-9) & (w > 0), w, 0).max(axis=1)
 
 
-def find(a, ra, Aa, b, rb, Ab, i, j, law, grow=MARGIN):
-    """Contact points between shape a (body i) and shape b (body j) with a gap below MARGIN; negative gap = penetration."""
+def find(a, ra, Aa, b, rb, Ab, i, j, law, grow=MARGIN, seeds=False):
+    """Contact points between shape a (body i) and shape b (body j) with a gap below grow; negative gap = penetration. seeds: more points, to start precise contact from."""
     d = rb + Ab @ b.centre - ra - Aa @ a.centre
     if np.any(np.abs(d) > np.abs(Aa) @ a.half + np.abs(Ab) @ b.half + 2 * grow): return []
-    both = inflate(a) ^ b.solid.transform(np.column_stack([Aa.T @ Ab, Aa.T @ (rb - ra)]))
+    both = inflate(a, grow) ^ b.solid.transform(np.column_stack([Aa.T @ Ab, Aa.T @ (rb - ra)]))
     if both.is_empty(): return []
     out = []; ida = a.big.original_id()
     def add(P, n, t, sel):
-        for k in sel: out.append(Point(i, j, ra + Aa @ P[k], Aa @ n, MARGIN - float(t[k]), law))
+        for k in sel: out.append(Point(i, j, ra + Aa @ P[k], Aa @ n, grow - float(t[k]), law))
     for reg in both.decompose():
         me = reg.to_mesh64(); V = np.asarray(me.vert_properties)[:, :3]; f = np.asarray(me.tri_verts).astype(np.int64)
         isa = np.repeat(np.asarray(me.run_original_id), np.diff(np.asarray(me.run_index).astype(np.int64)) // 3) == ida
@@ -126,8 +127,10 @@ def find(a, ra, Aa, b, rb, Ab, i, j, law, grow=MARGIN):
             if L > (1 - 1e-5) * Sa: t = s.max() - s                                       # flat face of a, corners of b
             elif L > (1 - 1e-5) * Sb: t = s - s.min()                                     # flat face of b, corners of a
             else:                                                                         # edge on edge, or two curved faces
-                c = (T.mean(axis=1) * ar[:, None]).sum(axis=0) / ar.sum(); add((c + o)[None], n, np.array([s.max() - s.min()]), [0]); continue
-            add(V, n, t, _pick(X, t, n)); continue
+                c = (T.mean(axis=1) * ar[:, None]).sum(axis=0) / ar.sum(); add((c + o)[None], n, np.array([s.max() - s.min()]), [0])
+                if seeds: add(V, n, s - s.min(), _pick(X, np.full(len(X), s.max() - s.min()), n, grow))
+                continue
+            add(V, n, t, _pick(X, t, n, grow)); continue
         rest = np.nonzero(isa & (ar > 0))[0]; N = cr / np.maximum(ar, 1e-300)[:, None]       # wrapped contact: one normal per face direction
         rest = rest[np.argsort(-ar[rest])]
         while len(rest):
@@ -135,7 +138,22 @@ def find(a, ra, Aa, b, rb, Ab, i, j, law, grow=MARGIN):
             if ar[grp].sum() < 0.02 * Sa: continue
             n = cr[grp].sum(axis=0); n /= np.linalg.norm(n); P = T[grp].reshape(-1, 3); P = P + 0.05 * (P.mean(axis=0) - P)
             t = _thickness(P, -n, T[~isa])
-            if t.max() > 0: add(P + o - n * t[:, None], n, t, _pick(P, t, n))
+            if t.max() > 0: add(P + o - n * t[:, None], n, t, _pick(P, t, n, grow))
+    return out
+
+
+def find_precise(a, ra, Aa, b, rb, Ab, i, j, law, count):
+    """find() on the true surfaces: the triangles are searched a little wider and every point found is moved to the true contact."""
+    from .precise import refine
+    grow = MARGIN + 1.2 * (a.exact.off + b.exact.off) + 1e-6; raw = find(a, ra, Aa, b, rb, Ab, i, j, law, grow, True)
+    if not raw: return []
+    got, lost = refine(a.exact, ra, Aa, b.exact, rb, Ab, [(P.p, P.n, P.gap) for P in raw], grow); out = []; count[0] += 1
+    found = len(got); got = [g for g in got if g[2] < MARGIN]
+    if not found:                                                                           # nothing precise here: the triangles
+        got = [g for g in lost if g[2] < MARGIN]; count[1] += bool(got)
+    while got:                                                                              # few points for every direction of the normal
+        same = [g for g in got if g[1] @ got[0][1] > 0.9999]; got = [g for g in got if g[1] @ got[0][1] <= 0.9999]; k = range(len(same)) if len(same) <= 4 else _pick(np.array([g[0] for g in same]), np.array([MARGIN - g[2] for g in same]), same[0][1])
+        out += [Point(i, j, same[m][0], same[m][1], same[m][2], law) for m in k]
     return out
 
 
@@ -181,7 +199,7 @@ class RigidStepper:
 
     def __init__(self, model, shapes, laws, limits=()):
         self.M, self.shapes, self.laws, self.limits = model, shapes, laws, limits
-        model._layout(); self.impacts = []; self.last = ([], np.zeros(0), None); self.fs = None; self.warm = {}; self.parts_of = []; C = model.compiled
+        model._layout(); self.impacts = []; self.last = ([], np.zeros(0), None); self.fs = None; self.warm = {}; self.seen = [0, 0]; self.parts_of = []; C = model.compiled
         at = {id(c): (k, r) for k, (c, r) in enumerate(C.all)}                          # per joint: its rows of the compiled equations on body j, and the keys of the others
         for jt in model.joints:
             own = [(s, slice(at[id(c)][1], at[id(c)][1] + c.rows)) for c in jt.constraints if id(c) in at for s, bs in ((0, C.i), (1, C.j)) if bs[at[id(c)][0]] == jt.j]
@@ -266,7 +284,9 @@ class RigidStepper:
         out = []
         for pairs, law in self.laws:
             if "curves" in law: i, j = pairs[0]; out += [Point(i, j, p, n, g, law) for p, n, g in law["curves"].near(S) if g < MARGIN]; continue
-            for i, j in pairs: out += find(self.shapes[i], S.r[i], S.A[i], self.shapes[j], S.r[j], S.A[j], i, j, law)
+            for i, j in pairs:
+                a, b = self.shapes[i], self.shapes[j]; x = (a, S.r[i], S.A[i], b, S.r[j], S.A[j], i, j, law)
+                out += find_precise(*x, self.seen) if getattr(a, "exact", None) and getattr(b, "exact", None) else find(*x)
         for l in self.limits: out += l.points(self.M, S)
         return out
 

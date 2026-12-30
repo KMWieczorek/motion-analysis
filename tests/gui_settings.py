@@ -20,6 +20,9 @@ def main():
     win.open_step(path=step); pump(300); sc = win.project.scene
     sc.joints = [JointDef("h", "revolute", GROUND, "crank", [0, 0, 0], [0, 0, 1], MotorDef("constant", {"speed": 1.0})), JointDef("s", "prismatic", GROUND, "piston", [0, 0, 0], [1, 0, 0], MotorDef("constant", {"speed": .01}))]; sc.part("rod").fixed = True; sc.forces = [ForceDef("Gravity", "gravity", {"g": [0, -9.80665, 0]})]; win._refresh_tree()
     hid = [a.text() for a in win.menu_actions if not any(t.widgetForAction(a) and t.widgetForAction(a).isVisible() for t in win.findChildren(W.QToolBar))]; check(not hid, f"every toolbar button is visible {hid}")
+    big = win.size()
+    for x in (1200, 1000): win.resize(x, 800); pump(250); hid = [a.text() for a in win.menu_actions if not any(t.widgetForAction(a) and t.widgetForAction(a).isVisible() for t in win.bars)]; check(win.width() == x and not hid, f"every toolbar button is visible in a window {x} wide {hid}")
+    win.resize(big); pump(250)
 
     def servo(d):
         d.name.setText("spin up"); d.descr.setText("servo, rotary"); type_into(d.at, "0.2"); choose(d.ac, "Motor"); choose(d.tg, "h"); choose(d.op, "accelerate to"); check(d.v.suffix() == " deg/s²" and d.dur.isVisible() and "acceleration goes" in d.note.text(), "acceleration in deg/s², with a duration and a hint")
@@ -46,9 +49,9 @@ def main():
     add = win.findChild(W.QPushButton, "plot_add"); choose(win.cat, "Displacement / Velocity / Acceleration"); choose(win.item, "Position of point"); choose(win.target, "piston"); choose(win.comp, "X"); click(add); y = win.curves[0][2].copy(); choose(win.item, "Angular velocity"); choose(win.target, "crank"); choose(win.comp, "Z"); click(add); w = win.curves[1][2].copy()
     sc.sensors = [SensorDef("s", sc.curves[0], "largest", 0, "above", 25.4, 0)]; win._sensors_changed()
     def sett(d):
-        check(d.acc.currentText() == "normal" and d.live.isChecked(), "settings start with the normal values"); choose(d.acc, "high"); type_into(d.mesh, "0.05"); choose(d.u["length"], "in"); choose(d.u["angular speed"], "rpm"); click(d.keep, QPoint(8, d.keep.height() // 2)); check(d.keep.isChecked(), "kept as defaults"); shot(d, "e_settings"); ok(d)
+        check(d.acc.currentText() == "normal" and d.live.isChecked(), "settings start with the normal values"); choose(d.acc, "high"); type_into(d.mesh, "0.05"); check(d.precise.isChecked(), "precise contact is on at first"); click(d.precise, QPoint(8, d.precise.height() // 2)); check(not d.precise.isChecked(), "precise contact switched off by mouse"); choose(d.u["length"], "in"); choose(d.u["angular speed"], "rpm"); click(d.keep, QPoint(8, d.keep.height() // 2)); check(d.keep.isChecked(), "kept as defaults"); shot(d, "e_settings"); ok(d)
     run_dialog(sett, lambda: tool(win, "act_settings")); check(np.allclose(win.curves[0][2] * 25.4, y) and win.curves[0][0].endswith("(in)") and np.allclose(win.curves[1][2] * math.pi / 30, w) and win.curves[1][0].endswith("(rpm)"), "plots in inch and rpm")
-    check(math.isclose(sc.sensors[0].low, 1.0), f"sensor limit converted: {sc.sensors[0].low} in"); check(sc.settings["accuracy"] == "high" and sc.settings["mesh_tol"] == .05 and json.load(open(DEF, encoding="utf-8"))["accuracy"] == "high", "settings stored, defaults written"); shot(win, "e_units")
+    check(math.isclose(sc.sensors[0].low, 1.0), f"sensor limit converted: {sc.sensors[0].low} in"); check(sc.settings["accuracy"] == "high" and sc.settings["mesh_tol"] == .05 and sc.settings["precise"] is False and json.load(open(DEF, encoding="utf-8"))["accuracy"] == "high", "settings stored, defaults written"); shot(win, "e_units")
 
     moved.clear(); solve("3", "0.001"); check(len(moved) > 2 and len(set(np.round(moved, 6))) > 2, f"parts moved on screen while solving ({len(moved)} pictures)"); check(np.allclose(win.actors["crank"].user_matrix, np.eye(4)), "back at the start pose afterwards")
     run_dialog(lambda d: (click(d.live, QPoint(8, d.live.height() // 2)), ok(d)), lambda: tool(win, "act_settings")); moved.clear(); solve("1", "0.005"); check(not moved, "no pictures when switched off")

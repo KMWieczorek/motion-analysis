@@ -44,11 +44,12 @@ def main():
     tool(win, "act_solve")
     check(wait(lambda: win.project.result is not None or win.errors, 100), "solve finished")
     if win.errors: check(False, f"errors: {win.errors}"); return
+    check(win.project.scene.settings["precise"] and not any("triangles" in n for n in win.project.result.notes), f"solved on the true surfaces {win.project.result.notes}")
     res = win.project.result; q = res.q[:, res.body("wheel")]
     wh = np.unwrap(2 * np.arctan2(q[:, 3], q[:, 0]), period=2 * math.pi); al = 2 * math.pi * res.t - math.pi
     ideal = -math.pi / 4 - np.arctan2(A * np.sin(al), D - A * np.cos(al)); e = np.abs(al) < math.radians(42)
     check(np.max(np.abs(wh - ideal)[e]) < 0.0073, f"wheel follows the closed form, max {math.degrees(np.max(np.abs(wh - ideal)[e])):.2f} deg")
-    check(abs(wh[-1] + math.pi / 2) < 0.02, f"wheel indexed {math.degrees(wh[-1]):.2f} deg")
+    check(abs(wh[-1] + math.pi / 2) < 0.004, f"wheel indexed {math.degrees(wh[-1]):.2f} deg")
     k = int(np.argmin(np.abs(res.t - 0.45))); win.set_frame(k); shot(win, "c2_engaged")
     choose(win.cat, "Forces"); choose(win.item, "Contact force"); choose(win.target, "wheel | crank"); choose(win.comp, "Magnitude")
     check(win.target.currentText() == "wheel | crank", "contact pair listed")

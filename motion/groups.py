@@ -55,7 +55,7 @@ def merge(scene):
         L = sum(np.array(q.inertia, float) @ np.array(q.initial_angular_velocity, float) + np.cross(x - c, q.mass * u) for q, x, u in zip(ps, com, V))
         parts.append(replace(ps[0], name=n, density=0.0, fixed=any(q.fixed for q in ps), mass=m, com=c.tolist(), inertia=I.tolist(), initial_velocity=v.tolist(), initial_angular_velocity=np.linalg.solve(I, L).tolist()))
         ms = [(np.asarray(scene.collision[q.name]["v"]) + x - c, scene.collision[q.name]["f"]) for q, x in zip(ps, com) if q.name in scene.collision]
-        if ms: v_, f_ = _union(ms); col[n] = dict(v=v_, f=f_)
+        if ms: v_, f_ = _union(ms); col[n] = dict(v=v_, f=f_, shapes=sum((list(scene.collision[q.name].get("shapes", [])) for q in ps if q.name in scene.collision), []))
     joints, gone = [], []
     for j in scene.joints:
         if j.a in to and name(j.a) == name(j.b): gone.append(j.name)

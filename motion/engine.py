@@ -17,7 +17,10 @@ from .friction import JointFriction
 from .events import EventRunner, Switched
 from .functions import corners
 from .expressions import reader
-from .scene import ACCURACY, SUBSTEP, LINEAR, force_function, Scene, GROUND, MOTOR_JOINTS
+from .expressions import Expression
+from .mates import Follower
+from .precise import Solid
+from .scene import QUANTITIES, ACCURACY, SUBSTEP, LINEAR, force_function, Scene, GROUND, MOTOR_JOINTS
 
 
 @dataclass
@@ -118,10 +121,14 @@ class NativeEngine(Engine):
             M.add_body(p.name, p.mass, np.array(p.inertia), r=p.com, v=p.initial_velocity,
                        w=p.initial_angular_velocity, fixed=p.fixed)
         def body(n): return M.ground if n == GROUND else M.body(n)
-        self.joint_map = {}; self.contacts = []; self.rigid = []; self.shapes = {}; self.motors = {}; self.applied = {}; self.events = None; cache = {}; self.limits = []
+        self.joint_map = {}; self.contacts = []; self.rigid = []; self.shapes = {}; self.motors = {}; self.applied = {}; self.events = None; cache = {}; self.limits = []; follow = []
         for j in scene.joints:
             a, b = body(j.a), body(j.b)
             mo = j.motor.function() if j.motor else None
+            if getattr(getattr(mo, "f", mo), "refs", None):
+                if mo.__class__ is not Expression: raise ValueError(f"motor on '{j.name}': results cannot be combined with the cycle angle")
+                if j.kind not in MOTOR_JOINTS: raise ValueError(f"motor not supported on {j.kind} joints")
+                follow.append((j, mo)); mo = None
             if mo is not None and scene.events: mo = self.motors[j.name] = Switched(mo)
             if mo is not None and j.kind not in MOTOR_JOINTS: raise ValueError(f"motor not supported on {j.kind} joints")
             fx = j.bushing or (scene.flex if j.name in soft else None)
@@ -133,7 +140,7 @@ class NativeEngine(Engine):
             elif j.kind == "fixed": jt = M.add_fixed(j.name, a, b, j.point)
             elif j.kind == "universal": jt = M.add_universal(j.name, a, b, j.point, j.axis, j.axis2 or j.axis)
             elif j.kind == "screw": jt = M.add_screw(j.name, a, b, j.point, j.axis, j.lead, motor=mo)
-            elif j.kind == "distance": jt = M.add_distance(j.name, a, b, j.point, j.point2 or j.point)
+            elif j.kind == "distance": jt = M.add_distance(j.name, a, b, j.point, j.point2 or j.point, mo)
             elif j.kind == "path":
                 if fx and j.bushing: raise ValueError(f"joint '{j.name}': a path joint cannot be a bushing")
                 M.flex = None
@@ -144,7 +151,7 @@ class NativeEngine(Engine):
                 M.flex = None
                 if not (j.path and j.path2): raise ValueError(f"joint '{j.name}' needs a curve on each part")
                 jt = M.add_curves(j.name, a, b, j.path["points"], j.path2["points"], j.path.get("closed", False), j.path2.get("closed", False))
-            else: jt = M.add_primitive(j.name, j.kind, a, b, j.point, j.axis, j.axis2)
+            else: jt = M.add_primitive(j.name, j.kind, a, b, j.point, j.axis, j.axis2, mo)
             self.joint_map[j.name] = jt
         M.flex = None
         for c in scene.couplings:
@@ -155,6 +162,14 @@ class NativeEngine(Engine):
             elif c.kind == "rack": jt = M.add_rack(c.name, ja, jb, p["radius"], p.get("pressure_angle", 0.0), p.get("flip", False))
             else: jt = M.add_coupler(c.name, ja, jb, c.function())
             self.joint_map[c.name] = jt
+        for j, f in follow:                                            # after all joints, because the results may belong to any of them
+            jt = self.joint_map[j.name]
+            try: f.bind(lambda n: reader(n, M, self.joint_map, body, LINEAR))
+            except ValueError as er: raise ValueError(f"motor on '{j.name}': {er}") from None
+            d = Follower(jt.coord or (M.trans_coord(jt) if j.kind == "prismatic" else M.rot_coord(jt)), f, QUANTITIES.index(j.motor.params.get("quantity", "displacement")))
+            if j.kind in ("distance", "angle"): c = jt.constraints.pop(); M.constraints = [x for x in M.constraints if x is not c]      # the mate itself gives way to its motor
+            M._layout(); d.start(M._state0()); jt.driver = d; jt.constraints.append(d); M.constraints.append(d)
+        if follow and scene.events and any(e.action.get("target") in [j.name for j, _ in follow] for e in scene.events): raise ValueError("an event cannot change a motor that follows results")
         if not forces: return M
         M.friction = [JointFriction(self.joint_map[j.name], j.friction) for j in scene.joints if j.friction and j.friction.get("mu", 0) > 0]
         self.limits = [JointLimit(M, self.joint_map[j.name], what, *j.limits[what], j.limits.get("e", 0.0)) for j in scene.joints if j.limits for what in ("turn", "slide") if j.limits.get(what)]
@@ -224,6 +239,9 @@ class NativeEngine(Engine):
                     if n not in cache: cache[n] = CollisionShape(scene.collision[n]["v"], scene.collision[n]["f"], n)
                     shapes[i] = cache[n]
                 if p.get("model", "elastic") == "rigid":
+                    for i in shapes if scene.settings.get("precise") else ():
+                        n = M.bodies[i].name; sh = scene.collision[n].get("shapes")
+                        if sh and getattr(shapes[i], "exact", None) is None: shapes[i].exact = Solid(sh, scene.part(n).com)
                     self.rigid.append((pairs, dict(e=p.get("e", 0.0), mu_s=p.get("mu_s", 0.0), mu_d=p.get("mu_d", 0.0), v_slide=p.get("v_slide", 1e-3), v_impact=p.get("v_impact", 0.01))))
                     self.shapes.update(shapes); continue
                 cf = ContactForce(shapes, pairs, k=p.get("k", 1e6), exp=p.get("exp", 1.5), cmax=p.get("cmax", 50.0), dmax=p.get("dmax", 1e-4),
@@ -267,6 +285,7 @@ class NativeEngine(Engine):
             return progress(t, te) if progress else False
         flex = any(j.flex for j in M.joints); hits = None; st = None
         if self.rigid or self.limits:
+            if any(isinstance(j.driver, Follower) for j in M.joints): raise ValueError("a motor that follows results does not work with rigid contact or joint limits; use elastic contact")
             if self.contacts: raise ValueError("use either rigid or elastic contact in one study, not both" if self.rigid else "joint limits are rigid stops and need rigid contact, not elastic contact")
             if flex: raise ValueError("bushings need elastic contact: rigid contact works with rigid joints only" if self.rigid else "joint limits are rigid stops and do not work together with bushings")
             h = 2.5e-4 * SUBSTEP[acc]
@@ -306,7 +325,7 @@ class NativeEngine(Engine):
                 motion[name], rate = res.joint_motion(jt)
                 if jt.driver is not None:
                     eff[name] = res.driver_effort(jt); pw[name] = eff[name] * rate; refl[name] = M.reflected_inertia(jt, res.frames)
-                    cs = corners(scene.joint(name).motor.function(), t_end)
+                    cs = [] if isinstance(jt.driver, Follower) else corners(scene.joint(name).motor.function(), t_end)
                     if cs: notes.append(f"motor on '{name}': the speed jumps at t = " + ", ".join(f"{c:.4g}" for c in cs[:6]) + " s. The force there would be infinite; it is missing from the results.")
         for j in scene.joints:
             jt = self.joint_map[j.name]
@@ -353,6 +372,10 @@ class NativeEngine(Engine):
         bad = [jf.jt.name for jf in M.friction if jf.jt.name in rep or jf.jt.name in out.shared]
         if bad: out.notes.append("friction in " + ", ".join(f"'{b}'" for b in bad) + ": rigid parts do not determine how the load is shared between these joints, so this friction is not reliable. Use bushings or remove redundant joints.")
         if slow: out.notes.append(slow)
+        if scene.settings.get("precise") and any("shapes" in c for c in scene.collision.values()):
+            rough = sorted({x.name for x in self.shapes.values() if getattr(x, "exact", None) is None}) if self.rigid else []
+            if rough: out.notes.append("no CAD surfaces for " + ", ".join(rough) + ": contact with these parts uses triangles.")
+            if st is not None and st.seen[1]: out.notes.append(f"precise contact: no contact point on the true surfaces or edges was found in {st.seen[1]} of {st.seen[0]} cases; the triangles were used there.")
         out.loads = part_loads(M, res, scene, self.joint_map, out); out.solved = scene; out.notes += unbalanced(out, scene)
         out.notes = getattr(scene, "group_notes", []) + out.notes
         if scene is not full: expand(out, full, scene)

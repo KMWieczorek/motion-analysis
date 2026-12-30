@@ -71,6 +71,13 @@ def servo():
     sc.events = [acc("u", .05, 40., .06), acc("d", .1537, -25., 0.0)]; return sc
 
 
+def precise():
+    import cadquery as cq
+    from test_precise import cad
+    sc = cad(dict(floor=(cq.Workplane().box(300, 80, 20).translate((0, 0, -10)).val(), True), roll=(cq.Workplane().cylinder(30, 12).edges(">Z").fillet(3).val().rotate(cq.Vector(0, 0, 0), cq.Vector(1, 0, 0), 90).moved(cq.Location(cq.Vector(0, 0, 12))), False)), mu_s=.3, mu_d=.2)
+    sc.forces[0].params["g"] = [2.0, 0, -9.0]; return sc
+
+
 CASES = {
     "hinges": arm, "free body spinning": lambda: free(Scene(parts=[part("a", (0, 0, 0))], forces=[G])),
     **{k: (lambda k=k: one(k)) for k in ("prismatic", "cylindrical", "spherical", "fixed", "planar", "inplane", "inline", "parallel")},
@@ -88,10 +95,12 @@ CASES = {
     "bushing per direction": lambda: with_(1, bushing=dict(kt=[1e5, 2e5, 4e4], ct=[50., 80., 100.], kr=[300., 200., 0.], cr=[.5, .4, .1], ft=[3., 0, -2.], fr=[.1, .2, 0])), "bushing": lambda: with_(1, bushing=dict(kt=1e5, ct=100., kr=300., cr=.5)), "redundant joints": lambda: arm(joints=[J("j3", "revolute", GROUND, "a", (0, 0, .1), (0, 0, 1))]),
     "rigid group": lambda: arm(parts=[part("c", (.4, .1, 0))], groups=[GroupDef("Q", ["b", "c"])]), "event": lambda: arm(forces=[F("f", "applied", **ROT)], events=[EventDef("e", dict(kind="time", at=.103), dict(on="force", target="f", op="off")), EventDef("d", dict(kind="time", at=.15), dict(on="joint", target="j2", op="off"))]),
     "acceleration servo": servo,
+    "distance that changes": lambda: one("distance", point2=[.3, .1, .05], motor=MotorDef("oscillating", dict(amplitude=.03, freq_hz=3.0))), "angle that changes": lambda: one("angle", ax=(1, 0, 0), axis2=[1, 1, 0], motor=MotorDef("distance", dict(displacement=.4, start=0.0, duration=.15))),
+    "motor follows a result": lambda: with_(1, motor=MotorDef("expression", dict(text="2*DTOR*{j1.angle}", quantity="displacement"))),
     "touching curves": curves, "curve contact, rigid": lambda: disc("rigid"), "curve contact, elastic": lambda: disc("elastic"),
-    "rigid contact": lambda: drop("rigid"), "elastic contact": lambda: drop("elastic"), "contact groups": lambda: drop("rigid", True),
+    "precise contact": precise, "rigid contact": lambda: drop("rigid"), "elastic contact": lambda: drop("elastic"), "contact groups": lambda: drop("rigid", True),
 }
-NOT_RIGID = {"curve contact, elastic", "bushing", "bushing per direction", "elastic contact"}; ALREADY = {"curve contact, rigid", "rigid contact", "contact groups", "joint limits"}
+NOT_RIGID = {"motor follows a result", "curve contact, elastic", "bushing", "bushing per direction", "elastic contact"}; ALREADY = {"precise contact", "curve contact, rigid", "rigid contact", "contact groups", "joint limits"}
 
 
 def check_file(path, tol):

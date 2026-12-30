@@ -16,9 +16,9 @@ from pyvistaqt import QtInteractor
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg, NavigationToolbar2QT
 from matplotlib.figure import Figure
 
-from . import coil, crashlog, library
+from . import coil, crashlog, library, plotstyle
 from .core import quat_to_mat
-from .dialogs import EventChart, LibraryDialog, SettingsDialog, ArrowDialog, CsysDialog, SensorDialog, JointDialog, CouplingDialog, BushingDialog, SpringDialog, ForceDialog, ContactDialog, GravityDialog, GroupDialog, PartDialog, EventDialog, CollisionDialog
+from .dialogs import EventChart, LibraryDialog, PlotDialog, SettingsDialog, ArrowDialog, CsysDialog, SensorDialog, JointDialog, CouplingDialog, BushingDialog, SpringDialog, ForceDialog, ContactDialog, GravityDialog, GroupDialog, PartDialog, EventDialog, CollisionDialog
 from .engine import NativeEngine, Engine
 from .adams import export_adams
 from .loads import export_loads
@@ -88,36 +88,49 @@ class MainWindow(W.QMainWindow):
         a = QtGui.QAction(text, self); a.setObjectName(name); a.setToolTip(tip or text); a.triggered.connect(slot)
         tb.addAction(a); self.menu_actions.append(a); return a
 
+    def _wrap(self):
+        """New toolbar row where the next group of buttons no longer fits, so that no button hides behind '...'."""
+        x = 0
+        for t in self.bars:
+            w = t.sizeHint().width(); new = x > 0 and (t is self.second or x + w > self.width()); x = w if new else x + w
+            if new != self.toolBarBreak(t): self.insertToolBarBreak(t) if new else self.removeToolBarBreak(t)
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e); self._wrap()
+
     def _build_ui(self):
         self.menu_actions = []
-        tb = W.QToolBar("Main"); tb.setObjectName("toolbar"); tb.setMovable(False); tb.setToolButtonStyle(QtCore.Qt.ToolButtonTextOnly)
-        self.addToolBar(tb)
+        self.bars = []                                    # groups of buttons; _wrap() puts them in as many rows as the window needs
+        def bar(name): t = W.QToolBar(name); t.setObjectName(f"toolbar{len(self.bars) + 1}"); t.setMovable(False); t.setToolButtonStyle(QtCore.Qt.ToolButtonTextOnly); self.addToolBar(t); self.bars.append(t); return t
+        tb = bar("File")
         self.a_open = self._act(tb, "Open STEP", self.open_step, "act_open_step", "Import a STEP assembly")
         self.a_load = self._act(tb, "Open study", self.open_project, "act_open_project")
         self.a_save = self._act(tb, "Save study", self.save_project, "act_save_project")
-        tb.addSeparator()
+        tb = bar("Joints and springs")
         self.a_joint = self._act(tb, "Add joint / motor", self.add_joint, "act_add_joint", "Mate between two parts, optionally driven by a motor")
         self.a_coup = self._act(tb, "Add gear / cam", self.add_coupling, "act_add_coupling", "Gears, rack and pinion, motion ratio or cam between two joints")
         self.a_spring = self._act(tb, "Add spring / damper", self.add_spring, "act_add_spring")
+        tb = bar("Loads, contact, events")
         self.a_force = self._act(tb, "Add force / torque", self.add_force, "act_add_force")
         self.a_contact = self._act(tb, "Add contact", self.add_contact, "act_add_contact", "Let parts push on each other, with friction")
         self.a_group = self._act(tb, "Rigid group", self.add_group, "act_add_group", "Let several parts move as one")
         self.a_event = self._act(tb, "Add event", self.add_event, "act_add_event", "Switch a motor, force or joint when something happens")
         self.a_grav = self._act(tb, "Gravity", self.set_gravity, "act_gravity")
-        tb.addSeparator()
+        tb = bar("Solve")
         self.a_dof = self._act(tb, "Degrees of freedom", self.show_dof, "act_dof")
         self.a_solve = self._act(tb, "Solve", self.solve, "act_solve", "Run the motion analysis")
-        tb2 = W.QToolBar("Results"); tb2.setObjectName("toolbar2"); tb2.setMovable(False); tb2.setToolButtonStyle(QtCore.Qt.ToolButtonTextOnly)
-        self.addToolBarBreak(); self.addToolBar(tb2); tb = tb2
+        tb = self.second = bar("Results")
         self.a_play = self._act(tb, "Play", self.toggle_play, "act_play")
         self.a_vec = self._act(tb, "Show arrows", self.toggle_vectors, "act_vectors", "Show or hide the arrows chosen under Arrow types"); self.a_vec.setCheckable(True)
         self.a_arrows = self._act(tb, "Arrow types", self.choose_arrows, "act_arrows", "Forces, moments, velocities and more")
         self.a_sensor = self._act(tb, "Add sensor", self.add_sensor, "act_add_sensor", "Largest value, average and more of a plotted curve, with an alert")
         self.a_plot = self._act(tb, "Plots", lambda: self.plot_dock.setVisible(True), "act_plots")
+        tb = bar("Tools")
         self.a_csys = self._act(tb, "Coordinate system", self.add_csys, "act_add_csys", "Own axes for the components in plots")
         self.a_chart = self._act(tb, "Event chart", self.event_chart, "act_event_chart", "Table and time chart of all events")
         self.a_lib = self._act(tb, "Library", self.open_library, "act_library", "Motors, springs and forces saved for other studies")
         self.a_set = self._act(tb, "Settings", self.edit_settings, "act_settings", "Accuracy, units and defaults of the study")
+        tb = bar("Check and export")
         self.a_coll = self._act(tb, "Collision check", self.check_collisions, "act_collisions", "Find overlaps between parts over the solved motion")
         self.a_csv = self._act(tb, "Export CSV", self.export_csv, "act_csv")
         self.a_loads = self._act(tb, "Export loads (FEA)", self.export_loads, "act_loads", "Forces, moments, points and inertia loads of every part over time")
@@ -185,7 +198,8 @@ class MainWindow(W.QMainWindow):
         ctl.addRow(self.use_com); ctl.addRow("Point (world, t=0)", self.pt); ctl.addRow(pickpt)
         self.plot_ctl = ctl
         for lab, w in (("Seen from part", self.ref), ("", self.ref_com), ("Second point", self.pt2), ("", self.pick2), ("Corner on part", self.corner), ("Corner point", self.pt3), ("", self.pick3)): ctl.addRow(lab, w)
-        ctl.addRow(add); ctl.addRow(clr); ctl.addRow(trace)
+        self.pprop = W.QPushButton("Plot properties…"); self.pprop.setObjectName("plot_properties"); self.pprop.clicked.connect(self.plot_properties); self.pprop.setEnabled(False)
+        ctl.addRow(add); ctl.addRow(self.pprop); ctl.addRow(clr); ctl.addRow(trace)
         cw = W.QWidget(); cw.setLayout(ctl)
         self.plot_scroll = W.QScrollArea(); self.plot_scroll.setWidget(cw); self.plot_scroll.setWidgetResizable(True); self.plot_scroll.setMaximumWidth(330); self.plot_scroll.setObjectName("plot_scroll")
         pl.addWidget(self.plot_scroll)
@@ -201,11 +215,16 @@ class MainWindow(W.QMainWindow):
         self.resizeDocks([self.model_dock, self.study_dock, self.analysis_dock], [230, 150, 230], QtCore.Qt.Vertical)
         self.resizeDocks([self.model_dock], [340], QtCore.Qt.Horizontal)
 
-    def _style_ax(self):
-        ax = self.ax; ax.set_facecolor("#1f2023")
-        for s in ax.spines.values(): s.set_color("#666")
-        ax.tick_params(colors="#ddd"); ax.xaxis.label.set_color("#ddd"); ax.yaxis.label.set_color("#ddd"); ax.grid(True, color="#3a3d44")
-        ax.set_xlabel("Time (s)")
+    def _plot_style(self): return plotstyle.plot_settings(self.project.scene.settings if self.project else {})
+    def _style_ax(self): plotstyle.style(self.fig, self.ax, self._plot_style(), self.against.currentText() if self.project else "Time (s)")
+
+    def plot_properties(self):
+        sc = self.project.scene; dlg = PlotDialog(self, self._plot_style(), [*self.ax.get_xlim(), *self.ax.get_ylim()])
+        if not dlg.exec(): return
+        sc.settings = {**sc.settings, "plot": dlg.result()}; self._replot()
+        if dlg.keep.isChecked():
+            try: save_defaults(plotstyle.without_own({**load_defaults(), "plot": dlg.result()})); self.statusBar().showMessage("Plot properties saved as defaults for new studies", 8000)
+            except (OSError, ValueError) as e: self._msg(f"Could not save the defaults: {e}")
 
     # ------------------------------------------------------------------ helpers
     def _msg(self, text, title="Motion Analysis"):
@@ -219,7 +238,7 @@ class MainWindow(W.QMainWindow):
 
     def _update_actions(self):
         has = self.project is not None
-        for a in (self.a_save, self.a_joint, self.a_coup, self.a_spring, self.a_force, self.a_contact, self.a_event, self.a_group, self.a_csys, self.a_chart, self.a_set, self.a_lib, self.a_adams, self.a_grav, self.a_dof, self.a_solve): a.setEnabled(has)
+        for a in (self.a_save, self.a_joint, self.a_coup, self.a_spring, self.a_force, self.a_contact, self.a_event, self.a_group, self.a_csys, self.a_chart, self.pprop, self.a_set, self.a_lib, self.a_adams, self.a_grav, self.a_dof, self.a_solve): a.setEnabled(has)
         res = has and self.project.result is not None
         for a in (self.a_play, self.a_vec, self.a_arrows, self.a_sensor, self.a_coll, self.a_csv, self.a_loads): a.setEnabled(res)
         self.slider.setEnabled(res)
@@ -478,7 +497,7 @@ class MainWindow(W.QMainWindow):
 
     def add_joint(self):
         sc = self.project.scene
-        dlg = JointDialog(self, self._names(), request_pick=self.request_pick, next_name=self._next("Joint", sc.joints))
+        dlg = JointDialog(self, self._names(), request_pick=self.request_pick, next_name=self._next("Joint", sc.joints), results=offered(sc, MOTOR_JOINTS, LINEAR))
         if dlg.exec():
             j = dlg.result()
             if j.a == j.b: self._msg("A joint needs two different parts."); return
@@ -574,7 +593,7 @@ class MainWindow(W.QMainWindow):
                 if a and b: s.low *= b / a; s.high *= b / a
         sc.settings = new; self.refresh_curves(); self._sensors_changed()
         if dlg.keep.isChecked():
-            try: save_defaults(new); self.statusBar().showMessage("Saved as defaults for new studies", 8000)
+            try: save_defaults(plotstyle.without_own(new)); self.statusBar().showMessage("Saved as defaults for new studies", 8000)
             except OSError as e: self._msg(f"Could not save the defaults: {e}")
 
     def _unit_of(self, s):
@@ -624,7 +643,7 @@ class MainWindow(W.QMainWindow):
             if dlg.exec(): dlg.apply(p); self.project.update_mass_properties(); self._refresh_tree()
         elif d[0] == "joint":
             k = next(i for i, j in enumerate(sc.joints) if j.name == d[1])
-            dlg = JointDialog(self, self._names(), sc.joints[k], self.request_pick)
+            dlg = JointDialog(self, self._names(), sc.joints[k], self.request_pick, results=offered(sc, MOTOR_JOINTS, LINEAR))
             if dlg.exec():
                 j = dlg.result()
                 if j.a == j.b: self._msg("A joint needs two different parts."); return
@@ -692,7 +711,7 @@ class MainWindow(W.QMainWindow):
         if not dlg.exec(): return
         n, e, jn = dlg.choice
         if e["type"] == "motor":
-            k = next(i for i, j in enumerate(sc.joints) if j.name == jn); j = copy.deepcopy(sc.joints[k]); j.motor = MotorDef(**copy.deepcopy(e["data"])); d = JointDialog(self, self._names(), j, self.request_pick)
+            k = next(i for i, j in enumerate(sc.joints) if j.name == jn); j = copy.deepcopy(sc.joints[k]); j.motor = MotorDef(**copy.deepcopy(e["data"])); d = JointDialog(self, self._names(), j, self.request_pick, results=offered(sc, MOTOR_JOINTS, LINEAR))
             if d.exec():
                 j = d.result()
                 if j.a == j.b: self._msg("A joint needs two different parts."); return
@@ -917,15 +936,14 @@ class MainWindow(W.QMainWindow):
     def _replot(self):
         self.ax.clear(); self._style_ax()
         k = self.against.currentIndex(); self.against.clear(); self.against.addItems(["Time (s)", "Frame number"] + [c[0] for c in self.curves]); self.against.setCurrentIndex(k if 0 <= k < self.against.count() else 0); k = self.against.currentIndex()
-        X = lambda t: t if k == 0 else np.arange(len(t)) if k == 1 else np.asarray(self.curves[k - 2][2], float); self.ax.set_xlabel(self.against.currentText()); self._x = X(self.curves[0][1]) if self.curves else None; self._dots = []
+        X = lambda t: t if k == 0 else np.arange(len(t)) if k == 1 else np.asarray(self.curves[k - 2][2], float); self._style_ax(); st = self._plot_style(); self._x = X(self.curves[0][1]) if self.curves else None; self._dots = []
         for n, (lab, t, y) in enumerate(self.curves):
             if n == k - 2: continue                                 # the curve on the horizontal axis
-            l, = self.ax.plot(X(t), y, label=lab, lw=1.6); self._dots.append((self.ax.plot([], [], "o", ms=6, color=l.get_color())[0], np.asarray(y, float)))
+            l, = self.ax.plot(X(t), y, label=lab, lw=st["width"]); self._dots.append((self.ax.plot([], [], "o", ms=6, color=l.get_color())[0], np.asarray(y, float)))
         ys = np.concatenate([y[np.isfinite(y)] for _, y in self._dots]) if self._dots else np.zeros(0)
         if len(ys) and np.ptp(ys) < 1e-9 * np.abs(ys).max(): m = ys.mean(); self.ax.set_ylim(m - 0.1 * abs(m), m + 0.1 * abs(m))        # constant: do not magnify round-off
-        if self._dots:
-            lg = self.ax.legend(fontsize=8, facecolor="#2b2d31", edgecolor="#555"); [x.set_color("#ddd") for x in lg.get_texts()]
-        self._cursor = self.ax.axvline(0, color="#ffd400", lw=1) if self.curves else None
+        self._cursor = self.ax.axvline(0, color=plotstyle.THEMES[st["theme"]]["cursor"], lw=1, visible=st["marker"]) if self.curves else None
+        [d.set_visible(st["marker"]) for d in self.ax.lines if d.get_marker() == "o"]; plotstyle.finish(self.ax, st)
         self._move_cursor(); self.fig.tight_layout(); self.canvas.draw_idle()
 
     def _move_cursor(self):
@@ -972,6 +990,9 @@ class MainWindow(W.QMainWindow):
 
     def showEvent(self, e):
         super().showEvent(e)
+        if not getattr(self, "_sized", False):            # screens with different scaling: Qt then opens the window smaller than asked for
+            self._sized = True; QtCore.QTimer.singleShot(0, lambda: None if self.isMaximized() else self.resize(QtCore.QSize(1500, 900).boundedTo(self.screen().availableSize())))
+
         QtCore.QTimer.singleShot(300, lambda: self.resizeDocks([self.plot_dock], [230], QtCore.Qt.Vertical))
 
     def closeEvent(self, e):

@@ -49,7 +49,7 @@ class Project:
             elif e.trigger["kind"] == "interference": need.update((e.trigger["part_a"], e.trigger["part_b"]))
         for n in (need | set(extra)) - set(sc.collision):
             g = self.geom(n); v, t = g.collision_mesh(sc.settings.get("mesh_tol", 0.02))
-            sc.collision[n] = {"v": v - g.com, "f": t}
+            sc.collision[n] = {"v": v - g.com, "f": t, "shapes": [g.shape]}
 
     def geom(self, name): return next(g for g in self.geoms if g.name == name)
 

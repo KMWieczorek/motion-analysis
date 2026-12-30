@@ -15,8 +15,8 @@ from .expressions import Expression
 GROUND = "ground"
 JOINT_KINDS = ("revolute", "prismatic", "cylindrical", "spherical", "fixed", "universal", "screw", "planar",
                "inplane", "inline", "parallel", "perpendicular", "angle", "distance", "path", "curve")
-MOTOR_JOINTS = ("revolute", "prismatic", "cylindrical", "screw", "path")          # rotation, except LINEAR
-LINEAR = ("prismatic", "path")
+MOTOR_JOINTS = ("revolute", "prismatic", "cylindrical", "screw", "path", "distance", "angle")          # rotation, except LINEAR
+LINEAR = ("prismatic", "path", "distance")
 COUPLING_KINDS = ("gear", "rack", "ratio", "cam")
 LIMITS = {"revolute": ("turn",), "screw": ("turn",), "prismatic": ("slide",), "cylindrical": ("turn", "slide"), "path": ("slide",)}
 BUSHING = {"kt": 1e7, "ct": 2e4, "kr": 1e4, "cr": 100.0}                   # N/m, N s/m, N m/rad, N m s/rad; own choice, not from a source
@@ -85,7 +85,7 @@ class MotorDef:
         if self.kind == "distance": return Smoothstep(p.get("displacement", 0.0), p.get("start", 0.0), p.get("duration", 1.0))
         if self.kind in ("segments", "data", "expression"):
             f = table_function(self.kind, p)
-            if getattr(getattr(f, "f", f), "refs", None): raise ValueError("motor: results can only be used in the expression of a force")
+            if getattr(getattr(f, "f", f), "refs", None): return f                 # follows results: mates.Follower
             n = QUANTITIES.index(p.get("quantity", "displacement"))
             if n == 0 and p.get("cycle") and abs(f.f.value(360.0) - f.f.value(0.0)) > 1e-9: raise ValueError("motor: a displacement over the cycle angle must end at the value it starts with")
             return Integral(f, n) if n else f
@@ -199,7 +199,7 @@ SUBSTEP = {"normal": 1.0, "high": 0.5, "very high": 0.25}
 UNITS = {"length": "mm", "force": "N", "moment": "N·m", "angle": "deg", "angular speed": "rad/s"}
 
 
-def default_settings(): return {"accuracy": "normal", "mesh_tol": 0.02, "live": True, "units": dict(UNITS)}       # mesh_tol: mm, distance of the contact triangles from curved faces. live: show the motion while it is calculated
+def default_settings(): return {"accuracy": "normal", "mesh_tol": 0.02, "precise": True, "live": True, "units": dict(UNITS)}       # mesh_tol: mm, distance of the contact triangles from curved faces. live: show the motion while it is calculated
 
 
 def defaults_file(): return Path(os.environ.get("MOTION_SETTINGS") or Path.home() / ".motion-analysis" / "settings.json")

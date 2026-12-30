@@ -41,7 +41,8 @@ class PartGeom:
     def collision_mesh(self, tol_mm=0.02, angle=0.1):
         """Finer closed mesh for contact: (vertices in m, triangles)."""
         v, t = self.shape.tessellate(tol_mm, angle)
-        return np.array([(p.x, p.y, p.z) for p in v]) * MM, np.array(t, int)
+        from .contact import joined
+        m = joined(np.array([(p.x, p.y, p.z) for p in v]) * MM, t); return np.array(m.vertices, float), np.array(m.faces, int)
 
 
 def edge_path(shape, point, step_mm=0.5, corner_deg=2.0):

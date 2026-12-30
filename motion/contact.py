@@ -34,13 +34,20 @@ def smooth_step(x, x0, h0, x1, h1):
     return h0 + (h1 - h0) * u * u * (3 - 2 * u)
 
 
+def joined(verts, faces):
+    """Mesh with equal corners joined and without triangles that have two equal corners (OpenCascade makes them at the pole of a ball and the tip of a cone)."""
+    import trimesh
+    m = trimesh.Trimesh(np.asarray(verts, float), np.asarray(faces, int), process=True); f = m.faces; ok = (f[:, 0] != f[:, 1]) & (f[:, 1] != f[:, 2]) & (f[:, 2] != f[:, 0])
+    if not ok.all(): m.update_faces(ok); m.remove_unreferenced_vertices()
+    return m
+
+
 class CollisionShape:
     """Closed mesh in the body frame (origin at the centre of mass)."""
 
     def __init__(self, verts, faces, name="part"):
         import manifold3d
-        import trimesh
-        m = trimesh.Trimesh(np.asarray(verts, float), np.asarray(faces, int), process=True)
+        m = joined(verts, faces)
         bad = f"the surface mesh of '{name}' is not closed, so contact cannot be calculated for it"
         if not m.is_watertight: raise ValueError(bad)
         if m.volume < 0: m.invert()

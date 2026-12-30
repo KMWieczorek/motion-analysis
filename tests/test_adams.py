@@ -124,7 +124,7 @@ def check(sc, tmp_path, T=.2, tol=1e-6, tamper=None):
     acf = open(tmp_path / "m.acf").read().split("\n"); assert acf[:2] == ["m", "m"] and ("SIMULATE/KINEMATICS" in " ".join(acf)) == (r.dof == 0); return out, X
 
 
-GOOD = [n for n in B.CASES if not re.search(r"contact|group|event|servo|friction|limit|stop|path|curve|cam|angle|distance|bushing|flex", n)]
+GOOD = [n for n in B.CASES if not re.search(r"follows|contact|group|event|servo|friction|limit|stop|path|curve|cam|angle|distance|bushing|flex", n)]
 @pytest.mark.parametrize("name", GOOD)
 def test_file_agrees_with_the_solved_motion(name, tmp_path):
     sc = B.CASES[name](); out, _ = check(sc, tmp_path); assert not [x for x in out if "LEFT OUT" in x and "expression uses results" not in x], out

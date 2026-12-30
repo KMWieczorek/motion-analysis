@@ -109,7 +109,8 @@ def export_adams(path, scene, engine=None):
         if k in PRIMITIVE: D.add(f"JPRIM/{D.id('JPRIM')}", PRIMITIVE[k], f"I = {I}", f"J = {J}", name=j.name); continue
         n = jid[j.name] = D.id("JOINT"); D.add(f"JOINT/{n}", "UNIVERSAL" if k == "universal" else SIMPLE[k], f"I = {I}", f"J = {J}", name=j.name)
         if k == "screw": D.add(f"JOINT/{D.id('JOINT')}", "SCREW", f"PITCH = {num(j.lead)}", f"I = {I}", f"J = {J}", name=j.name + "_thread")
-        if j.motor: f = D.time(j.motor.function()); D.add(f"MOTION/{D.id('MOTION')}", f"JOINT = {n}", "TRANSLATION" if k in LINEAR else "ROTATION", f"FUNCTION = {f}", name=j.name + "_motor")
+        if j.motor and getattr(j.motor.function(), "refs", None): out.append(f"motor on '{j.name}' LEFT OUT: its expression uses results")
+        elif j.motor: f = D.time(j.motor.function()); D.add(f"MOTION/{D.id('MOTION')}", f"JOINT = {n}", "TRANSLATION" if k in LINEAR else "ROTATION", f"FUNCTION = {f}", name=j.name + "_motor")
 
     if sc.couplings: D.title("COUPLINGS")
     kinds = {j.name: j for j in sc.joints}

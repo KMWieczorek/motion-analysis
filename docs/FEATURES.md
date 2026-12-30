@@ -37,7 +37,7 @@ Status column (2026-12-29): **Built**, **Partly** (what is missing is named), **
 Assembly mates are used as joints. Mate types the pages mention: concentric, coincident, distance, angle, hinge, path, linear/linear coupler, symmetry, mate primitives.
 | Feature | Scope | Note | Status |
 |---|---|---|---|
-| Concentric (removes 2 trans + 2 rot DOF), coincident, distance, angle mates | R | `c_degrees_freedom_motion`, `t_hinge_mates` | **Partly**: as joints and primitives, travel and angle limits for slide, cylindrical, hinge and screw joints; angle and point distance at the drawn value; no distance that changes during the motion |
+| Concentric (removes 2 trans + 2 rot DOF), coincident, distance, angle mates | R | `c_degrees_freedom_motion`, `t_hinge_mates` | **Built**: as joints and primitives, travel and angle limits for slide, cylindrical, hinge and screw joints; distance (between two points) and angle stay as drawn or are changed by a motor; an angle mate must stay between 0 and 180 deg |
 | Hinge mate (concentric + coincident, 1 rotational DOF, optional angle limits, reactions reported on the hinge) | R | `t_hinge_mates` | **Built** (hinge with angle limits and bounce, rigid stops) |
 | Linear/linear coupler (linear motion coupled to ground or a reference component) | R | `c_motion_components_linear_couplers` | **Built** (motion ratio) |
 | Path mate and path-mate motor (displacement, velocity or acceleration along a path) | R+ | `Chunk818636126`, `HIDD_DVE_AEMSIM_MOTORS_NEW` | **Built** (edge picked in the 3D view or points from a file; part B can follow the direction of the path and keep from rolling) |
@@ -92,15 +92,16 @@ Status: automatic handling, the warning, mate primitives and bushings (single jo
 | Linear and torsional damper: constant, exponent | R | `HIDD_DVE_SIM_DAMPERS` | **Partly**: exponents 1 to 4; negative ones are refused because the force at standstill would be infinite |
 | Spring display (coil diameter, coils, wire diameter) | R+ | UI only | **Built**: coils follow the parts during the animation; torsional springs as a flat spiral; starting sizes follow from the length (own choice) |
 | Initial velocity (linear and angular) | R | `c_displace_velocity_accel_plots` | **Built** |
-| Function Builder; expressions of time, cycle angle and results; supported functions (ABS, SIN, COS, ATAN2, BISTOP, IMPACT, IF, MAX, MIN, MOD, CHEBY, FORCOS, FORSIN, HAVSIN, ...; list read only up to MOD, remainder unread) | R | `c_Supported_Functions_SWMotion`, `r_expressions_functions_forces_motions` | **Partly**: all functions of the list, time and cycle angle for motors and forces; results (angle, travel, position, speed, distance) in force expressions only. Accelerations and reaction forces cannot be used in an expression |
+| Function Builder; expressions of time, cycle angle and results; supported functions (ABS, SIN, COS, ATAN2, BISTOP, IMPACT, IF, MAX, MIN, MOD, CHEBY, FORCOS, FORSIN, HAVSIN, ...; list read only up to MOD, remainder unread) | R | `c_Supported_Functions_SWMotion`, `r_expressions_functions_forces_motions` | **Partly**: all functions of the list, time and cycle angle for motors and forces; results (angle, travel, position, speed, distance) in force and motor expressions. Accelerations and reaction forces cannot be used in an expression |
 | Interpolation of data profiles: Akima spline, cubic spline, linear | R | `c_interpolation_method_comparison` | **Built** |
 | Cycle settings (cycle rate or cycle time) for cycle-angle profiles | R | `HIDD_MOTION_STUDY_PROPERTIES` | **Built** |
 | Element reuse across studies | R+ | `c_motion_element_reuse` | **Built**: "Library": motors, springs, forces, gravity and contact laws as files in `~/.motion-analysis/library`; missing parts are reported and chosen again |
 
 Built: motor and force profiles constant, oscillating / harmonic, distance, step, segments, data points, expression; motor values as displacement, velocity or
 acceleration; segments and data against time or cycle angle. Segment shapes: `r_segment_type_function_defs` (its "Cycloidal" has the same formula as Quarter-Cosine; a true
-cycloid is added as "Cycloid (true)"). Own choices: motion given by speed or acceleration starts at 0; step uses the cubic shape. Not built: a result as the variable of a motor,
-custom segment types.
+cycloid is added as "Cycloid (true)"). Own choices: motion given by speed or acceleration starts at 0; step uses the cubic shape. A motor whose expression uses results follows it like a drive
+with a time constant of 1 ms and does not push on what it measures; it starts from the pose drawn and does not work together with rigid contact, joint limits, the cycle angle or events that
+change this motor (own choices, the help does not describe the method). Not built: custom segment types.
 
 Expressions follow the page of each function in the help. Where a page contradicts itself: CHEBY uses the standard recurrence (the page prints a product instead of a difference),
 AINT(-6.5) = -6 as the formula says (the example says 0), and SWEEP fades in from x0 to x0 + dx as the text says (the formula fades in from 0 to dx). Results stand in braces, for example `{hinge.angle}`,
@@ -112,7 +113,7 @@ Built: rigid contact without penetration (standard) and the elastic law of the h
 | Feature | Scope | Note | Status |
 |---|---|---|---|
 | 3D solid body contact; pairs from a selection set, or two contact groups (pairs = n1 x n2, within-group ignored) | R+ | Needs mesh or analytic geometry collision | **Built** (all listed parts, or two groups) |
-| "Use Precise Contact" (analytic surfaces) versus polygon approximation; 3D contact resolution, accuracy settings | R+ | `HIDD_MOTION_STUDY_PROPERTIES` | **Not built**: curved faces are triangles within 0.02 mm |
+| "Use Precise Contact" (analytic surfaces) versus polygon approximation; 3D contact resolution, accuracy settings | R+ | `HIDD_MOTION_STUDY_PROPERTIES` | **Built** for rigid contact, on by default: contact points, normals and gaps on the true CAD faces and edges (`motion/precise.py`). Elastic contact, collision check and events use triangles (0.02 mm asked for; free-form faces can be further off, 0.05 mm was measured on a test shape) |
 | Material-pair based elastic and friction properties (order independent, e.g. rubber-steel) | R | the help does not print the values of its table | **Built**: own table of pairs, can be changed in the window; comes with friction values from named sources, without stiffness or damping values |
 | Impact model: Fn = k g^e + STEP(g, 0, 0, dmax, cmax) dg/dt (stiffness, exponent, max damping, penetration) | R | `HIDD_DVE_SIM_3DCONTACT` | **Built** (elastic contact) |
 | Restitution coefficient input | R | same (how it maps to the impact parameters is not stated, **?**) | **Built** (rigid contact) |
@@ -125,7 +126,7 @@ Built: rigid contact without penetration (standard) and the elastic law of the h
 - Integrators: GSTIFF (default, variable order and step), WSTIFF (coefficients depend on step size, better with discontinuities), SI2_GSTIFF (stabilized index-2, better velocity and acceleration error control, slower).
 - Advanced options: integrator type, maximum iterations (default 25), initial / minimum / maximum step size, Jacobian re-evaluation frequency.
 - Study properties: frames per second, animate during simulation, replace redundant mates with bushings and their parameters, 3D contact resolution, precise contact, accuracy, cycle settings, plot defaults, show all messages, use as defaults.
-- Status: own solver, so the three integrators and their options are **not offered**; "Accuracy" sets the error limits (normal, 10x or 100x tighter; rigid contact: steps 2x or 4x shorter). Duration, output step, bushing replacement with its parameters, animate during the run, contact resolution (distance of the triangles from curved faces), accuracy, cycle time (in each profile) and "use as defaults" are **built**; plot defaults are **not built**.
+- Status: own solver, so the three integrators and their options are **not offered**; "Accuracy" sets the error limits (normal, 10x or 100x tighter; rigid contact: steps 2x or 4x shorter). Duration, output step, bushing replacement with its parameters, animate during the run, contact resolution (distance of the triangles from curved faces), accuracy, cycle time (in each profile) and "use as defaults" are **built**; plot defaults are **built** (in the plot properties).
 - Solver internals are not documented beyond the above. The integrator names (GSTIFF, WSTIFF, SI2_GSTIFF) are those of the ADAMS solver family; the help does not say the solver is ADAMS.
 
 ## 8. Results and plots (`c_motion_study_plots`, `r_cats_subcats_motion_results`, `HIDD_DVE_COSMOS_RESULTS`)
@@ -142,7 +143,8 @@ Sensors from results (max, min, average, RMS, value at time) with alert conditio
 Built: all result types in the table; several curves on one plot, CSV export, moving marker, zoom, reference part. Position, velocity and
 acceleration can be seen from another part: that observer turns with the part, and the axes are the part's axes, which equal the world axes at the start. Angles start at zero in the
 start pose. Own choices where the help gives no formula: Rodrigues parameters = axis x tan(angle / 2); projection angle = angle of the part's next axis seen along the chosen axis;
-the third point of a 3-point angle is its corner; radial velocity is along the line from the reference point. **Not built**: most plot properties.
+the third point of a 3-point angle is its corner; radial velocity is along the line from the reference point. Plot properties: titles, ranges, text size, grid, legend, curve thickness,
+number format, dark or light background, time mark; colour and line style of single curves with the button above the plot. Not built: font choice, one plot with two vertical axes.
 Sensors watch one curve: largest, smallest, average, root mean square, last value or value at a time (average and root mean square are over time, trapezoid rule between output steps),
 with an alert above, below, between or not between limits. Arrows: reaction force and moment, contact force, displacement, velocity, acceleration, angular velocity; each kind has its own scale.
 Plots against time, frame number or another curve. Own coordinate systems, fixed or moving with a part, give the components of positions, velocities, accelerations, momentum and forces;
