@@ -36,6 +36,12 @@ def read(path):
     return out
 
 
+def bistop(x, v, lo, hi, k, e, c, d):
+    """As defined in the help of MotionSolve."""
+    def step(x, x0, h0, x1, h1): s = min(max((x - x0) / (x1 - x0), 0), 1); return h0 + (h1 - h0) * s * s * (3 - 2 * s)
+    return max(k * (lo - x)**e - step(x, lo - d, c, lo, 0) * v, 0) if x < lo else min(-k * (x - hi)**e - step(x, hi, 0, hi + d, c) * v, 0) if x > hi else 0.0
+
+
 class File:
     def __init__(self, path, res):
         self.st, self.res = read(path), res; self.M = {n: a for k, n, a, _ in self.st if k == "MARKER"}; self.word = {n: w for k, n, _, w in self.st if k == "MARKER"}; self.part = {}
@@ -59,12 +65,23 @@ class File:
         for q in range(k + 1): R = self.at(j, q)[1].T @ self.at(i, q)[1]; a.append(math.atan2(R[1, 0] - R[0, 1], R[0, 0] + R[1, 1]))
         return np.unwrap(a)[-1]
 
+    def load(self, i, j, k):
+        """Force and torque of the joint alone on marker i, world axes; the friction is a force of its own in the file."""
+        r = self.res; p = self.local(i)[0]; part = lambda m: self.part[int(self.M[m]["PART"])].name if int(self.M[m]["PART"]) > 1 else None; free = {q.name for q in self.part.values()}
+        n = next(q.name for q in r.solved.joints if np.allclose(q.point, p, atol=1e-12) and part(i) == (q.b if q.b in free else None) and part(j) == (q.a if q.a in free else None)); a = r.joint_names.index(n)
+        return r.joint_force[k, a] - r.friction_force.get(n, np.zeros((k + 1, 3)))[k], r.joint_moment[k, a] - r.friction_moment.get(n, np.zeros((k + 1, 3)))[k]
+
     def value(self, text, k):
+        ax = {}
+        for c, x in enumerate("XYZ"):
+            ax["F" + x] = lambda i, j, m, c=c: float(self.load(i, j, k)[0] @ self.at(m, k)[1][:, c]); ax["T" + x] = lambda i, j, m, c=c: float(self.load(i, j, k)[1] @ self.at(m, k)[1][:, c]); ax["W" + x] = lambda i, j, m, c=c: float((self.at(i, k)[3] - self.at(j, k)[3]) @ self.at(m, k)[1][:, c])
+            def vel(i, j, m, l, c=c): a, b = self.at(i, k), self.at(j, k); return float((a[2] - b[2] - np.cross(self.at(l, k)[3], a[0] - b[0])) @ self.at(m, k)[1][:, c])
+            ax["V" + x] = vel
+        ax.update(SQRT=math.sqrt, FM=lambda i, j: float(np.linalg.norm(self.load(i, j, k)[0])), TM=lambda i, j: float(np.linalg.norm(self.load(i, j, k)[1])), DZ=lambda i, j, m: float((self.at(i, k)[0] - self.at(j, k)[0]) @ self.at(m, k)[1][:, 2]), BISTOP=bistop)
         P = lambda i, j: (self.at(i, k), self.at(j, k)); dm = lambda i, j: float(np.linalg.norm(np.subtract(*(x[0] for x in P(i, j)))))
         def vr(i, j): a, b = P(i, j); return float((a[2] - b[2]) @ (a[0] - b[0]) / dm(i, j))
-        def wz(i, j, r): a, b = P(i, j); return float((a[3] - b[3]) @ self.at(r, k)[1][:, 2])
         def step(x, x0, h0, x1, h1): s = min(max((x - x0) / (x1 - x0), 0), 1); return h0 + (h1 - h0) * s * s * (3 - 2 * s)
-        return float(eval(text, {"__builtins__": {}}, dict(TIME=self.res.t[k], SIN=math.sin, ABS=abs, MIN=min, MAX=max, SIGN=lambda a, b: math.copysign(abs(a), b), STEP=step, CUBSPL=lambda x, z, n: float(self.S[n](x)), DM=dm, VR=vr, WZ=wz, AZ=lambda i, j: self.az(i, j, k))))
+        return float(eval(text, {"__builtins__": {}}, dict(TIME=self.res.t[k], SIN=math.sin, ABS=abs, MIN=min, MAX=max, SIGN=lambda a, b: math.copysign(abs(a), b), STEP=step, CUBSPL=lambda x, z, n: float(self.S[n](x)), DM=dm, VR=vr, **ax, AZ=lambda i, j: self.az(i, j, k))))
 
 
 def check(sc, tmp_path, T=.2, tol=1e-6, tamper=None):
@@ -108,6 +125,7 @@ def check(sc, tmp_path, T=.2, tol=1e-6, tamper=None):
                 push(k, int(X.M[I]["PART"]), p, F, T_); push(k, int(X.M[J_]["PART"]), q, -F, -T_)
         elif kind == "GFORCE":
             assert "FLOATING" in X.word[int(a["JFLOAT"])]
+            if any("BISTOP" in v for v in a.values()): continue             # a rigid stop in this study, a spring in the file: see test_stop_bounces_as_in_the_study
             for k in K: C = X.at(int(a["RM"]), k)[1]; v = [X.value(a[q], k) for q in ("FX", "FY", "FZ", "TX", "TY", "TZ")]; p = X.at(I, k)[0]; F, T_ = C @ v[:3], C @ v[3:]; push(k, int(X.M[I]["PART"]), p, F, T_); push(k, int(X.M[int(a["JFLOAT"])]["PART"]), p, -F, -T_)
         elif kind == "ACCGRAV": assert np.allclose([float(a[q + "GRAV"]) for q in "IJK"], r.gravity)
         else: assert kind in ("UNITS", "PART", "MARKER", "SPLINE", "OUTPUT", "RESULTS", "BUSHING"), kind
@@ -118,13 +136,17 @@ def check(sc, tmp_path, T=.2, tol=1e-6, tamper=None):
             want = np.zeros(6)
             for l in r.loads:
                 if l["part"] == p.name and l["source"] in names: f = l["force"][k]; want += np.r_[f, l["moment"][k] + np.cross(l["point"][k] - r.r[k, r.body(p.name)], f)]
+            for j in s.joints:
+                if j.name in r.friction_force and p.name in (j.a, j.b):
+                    b = next(q for q in s.parts if q.name == j.b) if j.b != GROUND else None; P = np.array(j.point) if b is None else r.r[k, r.body(b.name)] + quat_to_mat(r.q[k, r.body(b.name)]) @ (np.array(j.point) - b.com); f = r.friction_force[j.name][k]
+                    want += (1 if p.name == j.b else -1) * np.r_[f, r.friction_moment[j.name][k] + np.cross(P - r.r[k, r.body(p.name)], f)]
             assert np.allclose(W[k][p.name], want, atol=1e-5 * (1 + np.abs(want).max())), (p.name, k, W[k][p.name], want)
     M = NativeEngine().build_model(sc); M._layout()
     if not any(k == "BUSHING" for k, *_ in X.st): assert rows == M.m, (rows, M.m)
     acf = open(tmp_path / "m.acf").read().split("\n"); assert acf[:2] == ["m", "m"] and ("SIMULATE/KINEMATICS" in " ".join(acf)) == (r.dof == 0); return out, X
 
 
-GOOD = [n for n in B.CASES if not re.search(r"follows|contact|group|event|servo|friction|limit|stop|path|curve|cam|angle|distance|bushing|flex", n)]
+GOOD = [n for n in B.CASES if not re.search(r"follows|contact|group|event|servo|path|curve|cam|angle|distance|bushing|flex", n)]
 @pytest.mark.parametrize("name", GOOD)
 def test_file_agrees_with_the_solved_motion(name, tmp_path):
     sc = B.CASES[name](); out, _ = check(sc, tmp_path); assert not [x for x in out if "LEFT OUT" in x and "expression uses results" not in x], out
@@ -133,8 +155,25 @@ def test_file_agrees_with_the_solved_motion(name, tmp_path):
 def test_everything_that_is_left_out_is_named(tmp_path):
     for n in B.CASES:
         sc = B.CASES[n](); out = export_adams(str(tmp_path / "x.adm"), sc); text = open(tmp_path / "x.adm").read(); flat = re.sub(r"\n!\s+", " ", text); assert all(" ".join(x.encode("ascii", "replace").decode().split()) in flat for x in out)
-        want = [j.name for j in sc.joints if j.kind in ("path", "curve", "angle", "distance") or j.friction or j.limits] + [f.name for f in sc.forces if f.kind == "contact"] + [e.name for e in sc.events] + [c.name for c in sc.couplings if c.kind == "cam"]
+        want = [j.name for j in sc.joints if j.kind in ("path", "curve", "angle", "distance") or j.limits] + [f.name for f in sc.forces if f.kind == "contact"] + [e.name for e in sc.events] + [c.name for c in sc.couplings if c.kind == "cam"]
         if not sc.groups: assert all(any(w in x for x in out) for w in want), (n, want, out)
+
+
+@pytest.mark.parametrize("kind", ["revolute", "cylindrical", "prismatic", "spherical", "planar", "universal"])
+def test_friction_of_every_joint_type(kind, tmp_path):
+    sc = B.one(kind, friction=dict(mu=.15, radius=.012, length=.05, width=.03, thrust_radius=.02), **(dict(ax=(1, 0, 0), axis2=[1, .3, 0]) if kind == "universal" else {})); sc.parts[-1].initial_angular_velocity = [1.0, .5, 2.0]; out, X = check(sc, tmp_path); assert not [x for x in out if "friction" in x]
+    assert sum(k == "GFORCE" for k, *_ in X.st) >= 1 + (kind == "universal"); assert np.abs(X.res.friction_moment["j2"]).max() + np.abs(X.res.friction_force["j2"]).max() > 1e-3
+
+
+@pytest.mark.parametrize("e", [0.0, .4, .9])
+def test_stop_bounces_as_in_the_study(e, tmp_path):
+    """The spring in the file, solved here for the pendulum alone, gives back the speed that the study asks for."""
+    sc = B.arm(); sc.parts = sc.parts[:]; sc.joints = sc.joints[:1]; a = next(p for p in sc.parts if p.name == sc.joints[0].b); sc.parts = [p for p in sc.parts if p.fixed or p is a]; sc.forces = [f for f in sc.forces if f.kind == "gravity"]; sc.couplings = []; j = sc.joints[0]; j.motor = None; j.limits = {"turn": [-.1, .15], "e": e}
+    export_adams(str(tmp_path / "s.adm"), sc); t = next(v for k, _, x, _ in read(tmp_path / "s.adm") if k == "GFORCE" for v in x.values() if "BISTOP" in v); lo, hi, k, ex, c, d = (float(x) for x in t[:-1].split(",")[-6:]); assert (lo, hi, ex) == (-.1, .15, 1)
+    h = np.array(j.axis) / np.linalg.norm(j.axis); r = np.array(a.com) - j.point; r = r - (r @ h) * h; J = h @ np.array(a.inertia) @ h + a.mass * r @ r; assert k == pytest.approx(J * (2 * math.pi / 1e-3)**2, rel=1e-9)
+    from scipy.integrate import solve_ivp
+    for v0 in (-2.0, 2.0):
+        x0 = lo if v0 < 0 else hi; s = solve_ivp(lambda t, y: [y[1], bistop(y[0], y[1], lo, hi, k, ex, c, d) / J], (0, 2e-3), [x0, v0], rtol=1e-9, atol=1e-13, max_step=2e-6); assert lo < s.y[0, -1] < hi and -s.y[1, -1] / v0 == pytest.approx(max(e, .02), abs=2e-3)
 
 
 def test_spline_motor_long_lines_and_screw_motor(tmp_path):
@@ -142,7 +181,7 @@ def test_spline_motor_long_lines_and_screw_motor(tmp_path):
     sc = B.arm(); sc.joints[1] = B.J("j2", "screw", "a", "b", (.2, 0, 0), (0, 1, 0), lead=-.02, motor=MotorDef("constant", dict(speed=9.0))); check(sc, tmp_path)
 
 
-@pytest.mark.parametrize("case,tamper", [("screw", (r"PITCH = ", "PITCH = -")), ("gear", (r"CV = \d+", "CV = 1")), ("spring", (r"FUNCTION = -", "FUNCTION = ")), ("hinges", (r", REVOLUTE", ", CYLINDRICAL")), ("hinges", (r"IP = ", "IP = 1"))])
+@pytest.mark.parametrize("case,tamper", [("screw", (r"PITCH = ", "PITCH = -")), ("gear", (r"CV = \d+", "CV = 1")), ("spring", (r"FUNCTION = -", "FUNCTION = ")), ("hinges", (r", REVOLUTE", ", CYLINDRICAL")), ("hinges", (r"IP = ", "IP = 1")), ("universal joint friction", (r"TZ = -0", "TZ = 0")), ("joint friction", (r"/0.05", "/0.06"))])
 def test_the_check_notices_a_wrong_file(case, tamper, tmp_path):
     n = next(n for n in GOOD if case in n); check(B.CASES[n](), tmp_path)
     with pytest.raises(AssertionError): check(B.CASES[n](), tmp_path, tamper=tamper)

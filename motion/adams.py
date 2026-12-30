@@ -6,13 +6,18 @@ What the export cannot express is left out, named in the file and returned."""
 import math, os, re, textwrap
 from dataclasses import replace
 import numpy as np
+from scipy.optimize import brentq
 from .core import V_LOW, W_LOW, cross, perpendicular_pair
+from .friction import V_STICK, JointFriction
 from .functions import Constant, Harmonic, Linear, Step
 from .scene import GROUND, LINEAR, force_function
 
 SIMPLE = {"revolute": "REVOLUTE", "prismatic": "TRANSLATIONAL", "cylindrical": "CYLINDRICAL", "spherical": "SPHERICAL", "fixed": "FIXED", "planar": "PLANAR", "screw": "CYLINDRICAL"}
 PRIMITIVE = {"inplane": "INPLANE", "inline": "INLINE", "parallel": "PARALLEL_AXES", "perpendicular": "PERPENDICULAR"}
 SOFT = {"revolute": ("111", "110"), "prismatic": ("110", "111"), "cylindrical": ("110", "110"), "spherical": ("111", "000"), "fixed": ("111", "111")}     # held directions x, y, z: travel, turning
+
+
+STOP_PERIOD, STOP_RAMP = 1e-3, 1e-7        # s, m: a joint limit becomes a spring on which the mechanism would swing with this period; the damping is complete at this depth
 
 
 def num(x): s = f"{float(x) + 0.0:.15g}"; return s.replace("e", "E")
@@ -32,6 +37,28 @@ def frame(z, x=None):
     z = np.asarray(z, float) / np.linalg.norm(z)
     if x is None: x = perpendicular_pair(z)[0]
     x = np.asarray(x, float) - (np.asarray(x, float) @ z) * z; x = x / np.linalg.norm(x); return np.column_stack([x, cross(z, x), z])
+
+
+def rebound(z):
+    """Speed after / before the impact on a linear spring and damper (z = part of the critical damping) that cannot pull: contact ends where the force is zero."""
+    if abs(z - 1) < 1e-6: return math.exp(-2)
+    s = math.sqrt(abs(1 - z * z)); return math.exp(-z * (math.atan2(2 * z * s, 2 * z * z - 1) if z < 1 else math.log((z + s) / (z - s))) / s)
+
+
+def damping_for(e):
+    """The part of the critical damping that gives this bounce; a bounce below 0.02 is written as 0.02."""
+    return 0.0 if e >= 1 else float(brentq(lambda z: rebound(z) - max(e, 0.02), 0.0, 20.0, xtol=1e-14))
+
+
+def moving_mass(M, S, coord):
+    """Mass (kg) or inertia (kg m2) that resists a push along this coordinate, with everything that moves with it."""
+    M._layout(); Mi = np.zeros((M.nd, M.nd)); g = np.zeros(M.nd)
+    for b, c in M.col.items(): B = M.bodies[b]; Mi[c:c + 3, c:c + 3] = np.eye(3) / B.mass; Mi[c + 3:c + 6, c + 3:c + 6] = np.linalg.inv(S.A[b] @ B.inertia @ S.A[b].T)
+    for b, row in coord.jac(S):
+        if b in M.col: g[M.col[b]:M.col[b] + 6] += row
+    G = M._assemble(S, 0.0, False, True)[1]; G = G[M._independent_rows(G)]; x = Mi @ g
+    if len(G): x = x - Mi @ G.T @ np.linalg.solve(G @ Mi @ G.T, G @ x)
+    y = float(g @ x); return 1 / y if y > 1e-9 * float(g @ Mi @ g) else math.inf
 
 
 class Dataset:
@@ -60,6 +87,34 @@ class Dataset:
     def marker(self, part, p, R=None, name=None):
         k = self.id("MARKER"); a = angles(np.eye(3) if R is None else R); self.add(f"MARKER/{k}", f"PART = {part}", f"QP = {nums(p)}", "REULER = " + ", ".join(f"{math.degrees(x):.13f}".rstrip("0").rstrip(".").replace("-0", "0" if abs(x) < 1e-15 else "-0") + "D" for x in a), name=name); return k
 
+    def between(self, part, other, p, R, rm, name, **what):
+        """Force and torque on part at the point p, along the axes of marker rm, and the opposite on the other part."""
+        I = self.marker(part, p, R); J = self.id("MARKER"); self.add(f"MARKER/{J}", f"PART = {other}", "FLOATING")
+        self.add(f"GFORCE/{self.id('GFORCE')}", f"I = {I}", f"JFLOAT = {J}", f"RM = {rm}", *(f"{q} = {what.get(q, 0)}" + ("" if q == "TZ" else "\\") for q in ("FX", "FY", "FZ", "TX", "TY", "TZ")), name=name)
+
+    def friction(self, j, jt, pa, pb, R, I, J):
+        """The formulas of friction.py, with the load of the joint read by FX, TX and so on between its two markers."""
+        f = JointFriction(jt, j.friction); mu, p, k = f.mu, f.p, j.kind; q = lambda n, r=J: f"{n}({I}, {J}, {r})"; V = lambda n: f"{n}({I}, {J}, {J}, {J})"; half = lambda *t: "SQRT(" + " + ".join(f"({x})**2" for x in t) + ")"
+        def drag(N, speeds, arms):                                       # force against the sliding speeds (m/s), rising from 0 to mu N at V_STICK
+            v = f"ABS({speeds[0]})" if len(speeds) == 1 else half(*speeds); return [f"-{num(mu * a)}*({N}) *({s}) /{num(V_STICK)}*(1.5 - 0.5*MIN({v}/{num(V_STICK)}, 1)**2) /MAX({v}/{num(V_STICK)}, 1)" for s, a in zip(speeds, arms)]
+        put = lambda rm=J, **w: self.between(pb, pa, j.point, R, rm, j.name + "_friction" + ("" if rm == J else "_2"), **w)
+        if k == "spherical": r = p["radius"]; t = drag(f"FM({I}, {J})", [f"{num(r)}*{q(n)}" for n in ("WX", "WY", "WZ")], [r] * 3); return put(**dict(zip(("TX", "TY", "TZ"), t)))
+        if k == "planar":
+            N = f"ABS({q('FZ')})"; r = 2 / 3 * p["radius"]; t = drag(N, [V("VX"), V("VY")], [1, 1]); return put(FX=t[0], FY=t[1], **(dict(TZ=drag(N, [f"{num(r)}*{q('WZ')}"], [r])[0]) if r else {}))
+        if k == "universal":                                             # J has its Z along the arm on part a, I along the arm on part b
+            r = p["radius"]; Fa, Fb, e = q("FZ"), q("FZ", I), f"TM({I}, {J})/{num(p['length'])}"; c = f"(FM({I}, {J})**2 - {Fa}**2 - {Fb}**2)/4"
+            for rm, w in ((J, Fb), (I, Fa)): N = " + ".join(f"SQRT(MAX({c}, 0) + ({w}/2 {s} {e})**2)" for s in "+-"); put(rm, TZ=drag(N, [f"{num(r)}*{q('WZ', rm)}"], [r])[0])
+            return
+        L = num(p["length"]); N = " + ".join(half(f"{q('FX')}/2 {a} {q('TY')}/{L}", f"{q('FY')}/2 {b} {q('TX')}/{L}") for a, b in ("-+", "+-")); r = p.get("radius"); turn = f"{num(r)}*{q('WZ')}" if r else None
+        if k == "revolute": N += f" + {num(p['thrust_radius'] / r)}*ABS({q('FZ')})"; return put(TZ=drag(N, [turn], [r])[0])
+        if k == "cylindrical": t = drag(N, [turn, V("VZ")], [r, 1]); return put(TZ=t[0], FZ=t[1])
+        N += f" + {num(2 / p['width'])}*ABS({q('TZ')})"; put(FZ=drag(N, [V("VZ")], [1])[0])
+
+    def stop(self, j, what, mass, ell, pa, pb, R, I, J):
+        """A rigid stop as BISTOP: stiff, with the damping that gives the bounce of the study."""
+        lo, hi = (x if x is not None else s * 1e6 for x, s in zip(j.limits[what], (-1, 1))); w = 2 * math.pi / STOP_PERIOD; x, v = (f"AZ({I}, {J})", f"WZ({I}, {J}, {J})") if what == "turn" else (f"DZ({I}, {J}, {J})", f"VZ({I}, {J}, {J}, {J})")
+        t = f"BISTOP({x}, {v}, {num(lo)}, {num(hi)}, {num(mass * w * w)}, 1, {num(2 * damping_for(j.limits.get('e', 0.0)) * mass * w)}, {num(STOP_RAMP / ell)})"; self.between(pb, pa, j.point, R, J, f"{j.name}_{what}_limit", **{"TZ" if what == "turn" else "FZ": t})
+
     def time(self, f, k=1.0):
         """Function of time as text; what has no plain formula becomes a spline through points."""
         if isinstance(f, Constant): return num(k * f.c)
@@ -76,7 +131,7 @@ def export_adams(path, scene, engine=None):
     contacts = [f.name for f in scene.forces if f.kind == "contact"]; scene = replace(scene, forces=[f for f in scene.forces if f.kind != "contact"])      # their shapes are not needed here
     engine = engine or NativeEngine(); M = engine.build_model(scene); sc = engine.solved; S = M._state0(); D = Dataset(sc.t_end, sc.dt); out = []; fixed = {p.name for p in sc.parts if p.fixed} | {GROUND}
     pid = {n: 1 for n in fixed}; free = [p for p in sc.parts if not p.fixed]; [pid.__setitem__(p.name, k + 2) for k, p in enumerate(free)]; jid = {}
-    flexible = {j.name for j in sc.joints if engine.joint_map[j.name].__dict__.get("flex") is not None}
+    elastic = False; flexible = {j.name for j in sc.joints if engine.joint_map[j.name].__dict__.get("flex") is not None}
     D.add("UNITS/", "FORCE = NEWTON", "MASS = KILOGRAM", "LENGTH = METER", "TIME = SECOND")
 
     D.title("PARTS"); D.add("PART/1", "GROUND", name="ground"); D.n["PART"] = 1; world = D.marker(1, (0, 0, 0), name="world")
@@ -92,8 +147,9 @@ def export_adams(path, scene, engine=None):
         jt = engine.joint_map[j.name]; pa, pb = pid[j.a], pid[j.b]; k = j.kind
         if pa == pb: out.append(f"joint '{j.name}': connects two fixed parts, not needed"); continue
         if k not in SIMPLE and k not in PRIMITIVE and k != "universal": out.append(f"joint '{j.name}': type '{k}' has no counterpart here, LEFT OUT (the parts have more freedom than in this study)"); continue
-        for what, on in (("friction", j.friction and j.friction.get("mu", 0) > 0), ("limits", j.limits)):
-            if on: out.append(f"joint '{j.name}': {what} left out")
+        rub, stops = bool(j.friction and j.friction.get("mu", 0) > 0), [w for w in ("turn", "slide") if j.limits and j.limits.get(w)]
+        if stops and j.motor: out.append(f"joint '{j.name}': limits not needed, the motor sets the motion"); stops = []
+        if rub and j.name in flexible and k in SOFT and not j.motor: out.append(f"joint '{j.name}': friction left out, because the joint is flexible"); rub = False
         if k == "universal": F = [frame(R0(jt.j) @ jt.constraints[-1].b), frame(R0(jt.i) @ jt.constraints[-1].a)]                  # Z of each marker along its arm of the cross
         elif k == "perpendicular": F = [frame(j.axis2), frame(j.axis)]
         else: F = [frame(j.axis) if k not in ("spherical", "fixed") else np.eye(3)] * 2
@@ -109,6 +165,12 @@ def export_adams(path, scene, engine=None):
         if k in PRIMITIVE: D.add(f"JPRIM/{D.id('JPRIM')}", PRIMITIVE[k], f"I = {I}", f"J = {J}", name=j.name); continue
         n = jid[j.name] = D.id("JOINT"); D.add(f"JOINT/{n}", "UNIVERSAL" if k == "universal" else SIMPLE[k], f"I = {I}", f"J = {J}", name=j.name)
         if k == "screw": D.add(f"JOINT/{D.id('JOINT')}", "SCREW", f"PITCH = {num(j.lead)}", f"I = {I}", f"J = {J}", name=j.name + "_thread")
+        if rub: D.friction(j, jt, pa, pb, F[0], I, J)
+        for w in stops:
+            x = M.rot_coord(jt) if w == "turn" else M.trans_coord(jt); S = M._state0(); m = moving_mass(M, S, x)
+            if not math.isfinite(m): out.append(f"joint '{j.name}': limits left out, because the joint cannot move at the start"); continue
+            B = M.bodies[jt.j] if not M.bodies[jt.j].fixed else M.bodies[jt.i]; D.stop(j, w, m, math.sqrt(m / B.mass) if w == "turn" else 1.0, pa, pb, F[0], I, J); elastic = True
+            out.append(f"joint '{j.name}': the rigid stop is written as a stiff spring with damping, so it gives way a little")
         if j.motor and getattr(j.motor.function(), "refs", None): out.append(f"motor on '{j.name}' LEFT OUT: its expression uses results")
         elif j.motor: f = D.time(j.motor.function()); D.add(f"MOTION/{D.id('MOTION')}", f"JOINT = {n}", "TRANSLATION" if k in LINEAR else "ROTATION", f"FUNCTION = {f}", name=j.name + "_motor")
 
@@ -151,5 +213,5 @@ def export_adams(path, scene, engine=None):
     head = ["Motion analysis study, exported to an Adams/Solver dataset", "!", "! Lengths in m, masses in kg, forces in N.", "! This file has not been checked with Adams itself."] + (["! Left out or changed:"] + [("!   - " if k == 0 else "!     ") + l for x in out for k, l in enumerate(textwrap.wrap(x.encode("ascii", "replace").decode(), 72))] if out else [])
     with open(path, "w", encoding="ascii", newline="\n") as fh: fh.write("\n".join(head + D.lines + ["!", "END", ""]))
     base = os.path.splitext(path)[0]; n = os.path.basename(base); how = "KINEMATICS" if M.dof()[0] == 0 else "DYNAMICS"
-    with open(base + ".acf", "w", encoding="utf-8", newline="\n") as fh: fh.write("\n".join([n, n] + ([f"INTEGRATOR/GSTIFF, ERROR = 1E-6, HMAX = {num(sc.dt)}"] if how == "DYNAMICS" else []) + [f"SIMULATE/{how}, END = {num(sc.t_end)}, DTOUT = {num(sc.dt)}", "STOP", ""]))
+    with open(base + ".acf", "w", encoding="utf-8", newline="\n") as fh: fh.write("\n".join([n, n] + ([f"INTEGRATOR/GSTIFF, ERROR = 1E-6, HMAX = {num(min(sc.dt, STOP_PERIOD / 10) if elastic else sc.dt)}"] if how == "DYNAMICS" else []) + [f"SIMULATE/{how}, END = {num(sc.t_end)}, DTOUT = {num(sc.dt)}", "STOP", ""]))
     return out
