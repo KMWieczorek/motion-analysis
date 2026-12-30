@@ -7,3 +7,5 @@ _shots/
 chrono_ref/out/
 motion.log
 tests/.durations.json
+run/
+launcher.log

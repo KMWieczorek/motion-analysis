@@ -11,6 +11,8 @@ import traceback
 import numpy as np
 import pyvista as pv
 import vtk
+from pathlib import Path
+
 from PySide6 import QtCore, QtGui, QtWidgets as W
 from pyvistaqt import QtInteractor
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg, NavigationToolbar2QT
@@ -1008,6 +1010,6 @@ class MainWindow(W.QMainWindow):
 def main(argv=None):
     crashlog.enable()
     app = W.QApplication(argv or sys.argv)
-    win = MainWindow(); win.show()
+    app.setWindowIcon(QtGui.QIcon(str(Path(__file__).resolve().parents[1] / "launcher" / "motion.ico"))); win = MainWindow(); win.show()
     if len(app.arguments()) > 1: win.open_step(path=app.arguments()[1])
     sys.exit(app.exec())

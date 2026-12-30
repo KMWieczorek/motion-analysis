@@ -5,6 +5,8 @@ Feature list with sources and scope: `docs/FEATURES.md`. Engine evaluation: `doc
     python -m venv .venv ; .venv\Scripts\pip install -r requirements.txt
     .venv\Scripts\python -m motion samples\slider_crank.step
 
+Start menu entry: `powershell -ExecutionPolicy Bypass -File launcher\install_shortcut.ps1`. It starts a separate copy of `main` in `run\`, brought up to date at each start.
+
 Workflow: Open STEP -> Add joint / motor (pick a hole or face in the 3D view for point and axis) -> optional spring, force, contact, gravity ->
 Degrees of freedom -> Solve -> slider / Play, Show arrows (kinds under Arrow types), Plots, Add sensor, Coordinate system, Event chart, Settings, Export CSV, Export loads (FEA) (format: `docs/LOADS_FORMAT.md`).
 
